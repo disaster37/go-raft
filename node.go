@@ -312,6 +312,12 @@ func (n *Node) Start(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	// Keep the local generation metadata in sync with the authoritative
+	// cluster generation, including the value this node may have just bumped.
+	// Otherwise the durable cache envelope records a stale generation.
+	if clusterGen > n.generation {
+		n.generation = clusterGen
+	}
 	if n.cfg.RecoveryMode || effectiveRecovery {
 		if _, err := storage.ClearRaftState(dir, nodeID); err != nil {
 			return fmt.Errorf("clear raft state: %w", err)
@@ -1096,6 +1102,11 @@ func (n *Node) ReadKeyring() (*keyring.TLSKeyring, error) {
 func (n *Node) ApplyKeyring(ctx context.Context, kr *keyring.TLSKeyring) (uint64, error) {
 	if kr == nil {
 		return 0, fmt.Errorf("apply keyring: nil keyring")
+	}
+	if n.draining.Load() {
+		// Plan §3.7: drain stops new rotation transitions; the shutdown path
+		// must not race a keyring commit.
+		return 0, fmt.Errorf("apply keyring: node is draining for shutdown")
 	}
 	payload, err := json.Marshal(kr)
 	if err != nil {

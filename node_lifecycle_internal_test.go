@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -78,12 +79,17 @@ func (f *fakeRecoveryStore) PublishKeyring(_ context.Context, kr *keyring.TLSKey
 
 func (f *fakeRecoveryStore) materialLocked() *pki.BootstrapMaterial {
 	raw, _ := json.Marshal(f.kr)
-	return &pki.BootstrapMaterial{
+	mat := &pki.BootstrapMaterial{
 		ClusterID:      f.identity.ClusterID,
 		BootstrapToken: f.identity.BootstrapToken,
 		BootstrapState: f.identity.BootstrapState,
 		KeyringJSON:    raw,
 	}
+	if active := f.kr.GetActive(); active != nil {
+		mat.CACertPEM = active.CertPEM
+		mat.CAKeyPEM = []byte(active.KeyPEM)
+	}
+	return mat
 }
 
 func startClaimNode(t *testing.T, dir string, store *fakeRecoveryStore) *Node {
@@ -261,5 +267,107 @@ func TestCleanRejoinRejectsUnrelatedTombstone(t *testing.T) {
 	}
 	if _, err := os.Stat(n.tombstonePath()); !os.IsNotExist(err) {
 		t.Fatal("tombstone was not removed")
+	}
+}
+
+// Plan §3.7 step 1: drain must stop new rotation transitions, so a keyring
+// commit cannot race the shutdown path.
+func TestApplyKeyringBlockedWhileDraining(t *testing.T) {
+	n := newInternalNode(t)
+	key, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "drain", "org", nil, nil, time.Hour, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{key}, ActiveKeyID: key.ID, Term: 1}
+	if _, err := n.ApplyKeyring(context.Background(), kr); err != nil {
+		t.Fatalf("base path should reach raft: %v", err)
+	}
+	n.draining.Store(true)
+	_, err = n.ApplyKeyring(context.Background(), kr)
+	if err == nil || !strings.Contains(err.Error(), "draining") {
+		t.Fatalf("expected draining error, got %v", err)
+	}
+}
+
+// The transition gate opens for a true single-server cluster once the local
+// durable installation matches, and a divergent digest must block it.
+func TestKeyringInstalledSingleServerGate(t *testing.T) {
+	store := &fakeRecoveryStore{}
+	n := startClaimNode(t, t.TempDir(), store)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := n.WaitForLeader(ctx); err != nil {
+		t.Fatalf("wait for leader: %v", err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	var kr *keyring.TLSKeyring
+	for kr == nil {
+		kr = n.fsm.Keyring()
+		if time.Now().After(deadline) {
+			t.Fatal("keyring was never seeded")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	digest, err := kr.CanonicalDigest(n.clusterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		ok, gateErr := n.KeyringInstalled(context.Background(), kr, digest)
+		if gateErr != nil {
+			t.Fatalf("gate: %v", gateErr)
+		}
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("single-server gate never satisfied by the local durable install")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ok, _ := n.KeyringInstalled(context.Background(), kr, "not-the-required-digest"); ok {
+		t.Fatal("a divergent digest must block the gate")
+	}
+}
+
+// A local keyring cache belonging to a different cluster identity must be
+// deleted when a valid recovery source exists (plan §3.4), not merely ignored.
+func TestResolveRecoverySourceDeletesForeignClusterCache(t *testing.T) {
+	dir := t.TempDir()
+	tlsDir := filepath.Join(dir, "tls")
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreignKey, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "foreign", "org", nil, nil, time.Hour, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{foreignKey}, ActiveKeyID: foreignKey.ID, Term: 9, AppliedIndex: 9}
+	if err := keyring.SaveCache(keyring.CachePath(tlsDir), "other-cluster", 1, foreign); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeRecoveryStore{}
+	currentKey, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "current", "org", nil, nil, time.Hour, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.kr = &keyring.TLSKeyring{Keys: []*keyring.TLSKey{currentKey}, ActiveKeyID: currentKey.ID, Term: 2, AppliedIndex: 2}
+	store.identity = pki.ClusterIdentity{ClusterID: "my-cluster", BootstrapState: "ready"}
+
+	n := &Node{
+		cfg:     &config.Config{Dir: dir, TLS: config.TLSConfig{Dir: tlsDir, Enabled: true}},
+		logger:  observ.NewNoopLogger(),
+		nodeID:  "node-0",
+		desired: fixedDesired{peers: []discovery.Peer{{ID: "node-0", Address: "127.0.0.1:1"}}},
+	}
+	n.keyringStore = store
+	if err := n.resolveRecoverySource(context.Background(), false); err != nil {
+		t.Fatalf("resolve recovery source: %v", err)
+	}
+	if _, statErr := os.Stat(keyring.CachePath(tlsDir)); !os.IsNotExist(statErr) {
+		t.Fatal("foreign-cluster cache was not deleted")
+	}
+	if n.clusterID != "my-cluster" || n.preloadedKeyring == nil || n.preloadedKeyring.Term != 2 {
+		t.Fatalf("selected = cluster %q preloaded %+v", n.clusterID, n.preloadedKeyring)
 	}
 }

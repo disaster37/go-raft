@@ -767,6 +767,9 @@ func TestInternalStartSingleNodeRecovery(t *testing.T) {
 	if fencer.bumps != 1 {
 		t.Fatalf("bumps = %d", fencer.bumps)
 	}
+	if n2.generation != fencer.gen {
+		t.Fatalf("node generation = %d, want the bumped cluster generation %d", n2.generation, fencer.gen)
+	}
 	if got, ok, _ := n2.KV().Get("b", "k"); !ok || string(got) != "v" {
 		t.Fatalf("recovered = %q ok=%v", got, ok)
 	}

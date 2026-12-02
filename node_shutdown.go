@@ -276,17 +276,30 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 	if kr == nil || n.keyringManager == nil {
 		return false, nil
 	}
+	extended, _ := n.metrics.(observ.ExtendedMetricsCollector)
+	blockers := 0
+	defer func() {
+		// Expose how many servers currently hold the transition back, even
+		// on early returns, so operators can see a stuck gate (plan Task 10).
+		if extended != nil {
+			extended.SetRotationGateBlockers(blockers)
+		}
+	}()
 	current := n.keyringManager.CurrentKeyring()
 	if current == nil {
+		blockers++
 		return false, nil
 	}
 	if current.Term != kr.Term || current.AppliedIndex != kr.AppliedIndex {
+		blockers++
 		return false, nil
 	}
 	if n.keyringManager.InstalledDigest() != digest {
+		blockers++
 		return false, nil
 	}
 	if n.keyringManager.InstallError() != "" {
+		blockers++
 		return false, nil
 	}
 	configuration, err := n.GetConfiguration()
@@ -306,6 +319,7 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		return true, nil
 	}
 	if n.autopilot == nil {
+		blockers += remote
 		return false, nil
 	}
 	for _, server := range configuration.Servers {
@@ -315,14 +329,17 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		}
 		echo, ok := n.autopilot.InstalledState(id)
 		if !ok {
-			return false, nil
+			blockers++
+			continue
 		}
 		if echo.KeyringInstallError != "" {
-			return false, nil
+			blockers++
+			continue
 		}
 		if echo.InstalledTerm != kr.Term || echo.InstalledLogIndex != kr.AppliedIndex || echo.InstalledDigest != digest {
-			return false, nil
+			blockers++
+			continue
 		}
 	}
-	return true, nil
+	return blockers == 0, nil
 }

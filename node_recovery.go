@@ -163,6 +163,14 @@ func (n *Node) resolveRecoverySource(ctx context.Context, hasState bool) error {
 	if cacheErr != nil && secretKR == nil {
 		return fmt.Errorf("load local keyring cache: %w", cacheErr)
 	}
+	if cacheErr != nil && secretKR != nil && errors.Is(cacheErr, keyring.ErrCacheClusterMismatch) {
+		// The cache belongs to another cluster identity. Invalidate it (plan
+		// §3.4) so stale bytes cannot linger on a reused disk.
+		if err := keyring.DeleteCache(n.cachePath()); err != nil {
+			return err
+		}
+		n.logger.Warn("deleted keyring cache belonging to a different cluster", nil)
+	}
 	// On a parallel fresh deployment a follower can start before ordinal-0
 	// claims the Secret. Wait for it instead of failing startup, but never wait
 	// when valid local recovery material exists.
@@ -171,6 +179,12 @@ func (n *Node) resolveRecoverySource(ctx context.Context, hasState bool) error {
 		cacheKR, cacheClusterID, cacheGeneration, cacheErr = keyring.LoadCacheState(n.cachePath(), identity.ClusterID)
 		if cacheErr != nil && secretKR == nil {
 			return fmt.Errorf("load local keyring cache: %w", cacheErr)
+		}
+		if cacheErr != nil && secretKR != nil && errors.Is(cacheErr, keyring.ErrCacheClusterMismatch) {
+			if delErr := keyring.DeleteCache(n.cachePath()); delErr != nil {
+				return delErr
+			}
+			n.logger.Warn("deleted keyring cache belonging to a different cluster", nil)
 		}
 	}
 
