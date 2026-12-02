@@ -14,6 +14,7 @@ import (
 	hraft "github.com/hashicorp/raft"
 
 	"github.com/disaster37/go-raft/discovery"
+	"github.com/disaster37/go-raft/internal/fileutil"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/storage"
@@ -415,7 +416,7 @@ func (n *Node) writeLocalGeneration(gen uint64) error {
 		return nil
 	}
 	path := filepath.Join(n.cfg.Dir, "generation")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf("%d", gen)), 0o600); err != nil {
+	if err := fileutil.AtomicWriteFile0600(path, []byte(fmt.Sprintf("%d", gen))); err != nil {
 		return fmt.Errorf("write local generation: %w", err)
 	}
 	return nil

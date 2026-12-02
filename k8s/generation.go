@@ -119,5 +119,5 @@ func ReadLocalGeneration(dir string) (uint64, bool) {
 
 // WriteLocalGeneration records the synchronized generation on disk.
 func WriteLocalGeneration(dir string, gen uint64) error {
-	return fileutil.WriteFile0600(filepath.Join(dir, localGenerationFile), []byte(strconv.FormatUint(gen, 10)))
+	return fileutil.AtomicWriteFile0600(filepath.Join(dir, localGenerationFile), []byte(strconv.FormatUint(gen, 10)))
 }

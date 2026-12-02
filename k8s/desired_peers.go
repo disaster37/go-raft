@@ -40,7 +40,7 @@ func (r *DesiredPeerResolver) ResolveDesiredPeers(ctx context.Context) ([]discov
 	if r.statefulSetName == "" || r.headlessService == "" || r.namespace == "" {
 		return nil, 0, fmt.Errorf("desired peers: statefulset name, headless service, and namespace are required")
 	}
-	replicas, err := r.reader.DesiredReplicas(ctx)
+	replicas, generation, err := r.reader.DesiredState(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("desired peers: %w", err)
 	}
@@ -63,5 +63,5 @@ func (r *DesiredPeerResolver) ResolveDesiredPeers(ctx context.Context) ([]discov
 	if err != nil {
 		return nil, 0, err
 	}
-	return canonical, int64(replicas), nil
+	return canonical, generation, nil
 }

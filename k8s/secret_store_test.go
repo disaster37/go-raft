@@ -175,7 +175,7 @@ func TestClaimBootstrapIsExclusive(t *testing.T) {
 func TestDesiredPeerResolver(t *testing.T) {
 	replicas := int32(3)
 	client := fake.NewSimpleClientset(&appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "sts", Namespace: "ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "sts", Namespace: "ns", Generation: 3},
 		Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
 	})
 	resolver := NewDesiredPeerResolver(client, "ns", "sts", "headless", "cluster.local", 8081)
@@ -191,13 +191,13 @@ func TestDesiredPeerResolver(t *testing.T) {
 	}
 	replicas = 1
 	if _, err := client.AppsV1().StatefulSets("ns").Update(context.Background(), &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "sts", Namespace: "ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "sts", Namespace: "ns", Generation: 4},
 		Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
 	}, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	peers, generation, err = resolver.ResolveDesiredPeers(context.Background())
-	if err != nil || generation != 1 || len(peers) != 1 {
+	if err != nil || generation != 4 || len(peers) != 1 {
 		t.Fatalf("peers = %+v generation=%d err=%v", peers, generation, err)
 	}
 }
