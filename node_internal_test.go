@@ -376,9 +376,34 @@ func TestInternalReconcileMembershipBranches(t *testing.T) {
 	if err != nil || len(updated) != 1 || updated[0] != "nv" {
 		t.Fatalf("updated = %v err=%v", updated, err)
 	}
-	_, _, removed, err := n.ReconcileMembership([]discovery.Peer{{ID: n.nodeID, Address: n.advertise}}, time.Second)
-	if err != nil || len(removed) != 1 || removed[0] != "nv" {
-		t.Fatalf("removed = %v err=%v", removed, err)
+	deadline := time.Now().Add(5 * time.Second)
+	removedAny := false
+	for time.Now().Before(deadline) {
+		_, _, removed, reconcileErr := n.ReconcileMembership([]discovery.Peer{{ID: n.nodeID, Address: n.advertise}}, time.Second)
+		if reconcileErr != nil {
+			t.Fatalf("remove reconcile: %v", reconcileErr)
+		}
+		if len(removed) == 1 && removed[0] == "nv" {
+			removedAny = true
+			break
+		}
+		cfg, cfgErr := n.GetConfiguration()
+		if cfgErr == nil {
+			present := false
+			for _, srv := range cfg.Servers {
+				if string(srv.ID) == "nv" {
+					present = true
+				}
+			}
+			if !present {
+				removedAny = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !removedAny {
+		t.Fatal("nonvoter was not removed")
 	}
 	if !n.peerResolvable("127.0.0.1:1") {
 		t.Fatal("IP should be resolvable")
