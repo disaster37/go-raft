@@ -17,7 +17,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Storage.Backend != StorageBackendRaftBoltDB {
 		t.Fatalf("backend = %q", cfg.Storage.Backend)
 	}
-	if cfg.TLS.PKIMode != PKIModeSharedCA {
+	if cfg.TLS.PKIMode != PKIModeSelfSigned {
 		t.Fatalf("pki mode = %q", cfg.TLS.PKIMode)
 	}
 	if cfg.PerformanceMultiplier != 5.0 {
@@ -249,6 +249,45 @@ func TestRegisterViperDefaultsAndEnv(t *testing.T) {
 func TestDecodeSettingsError(t *testing.T) {
 	if err := DecodeSettings(map[string]any{"apply_timeout": "bad"}, &Config{}); err == nil {
 		t.Fatal("expected duration error")
+	}
+}
+
+func TestValidateRaw(t *testing.T) {
+	base := DefaultConfig()
+	if err := ValidateRaw(&base); err != nil {
+		t.Fatalf("default config should validate raw: %v", err)
+	}
+	zero := DefaultConfig()
+	zero.Discovery.Replicas = 0
+	if err := ValidateRaw(&zero); err == nil {
+		t.Fatal("expected zero replicas error before defaults")
+	}
+	wildcard := DefaultConfig()
+	wildcard.AdvertiseAddr = "0.0.0.0:8081"
+	if err := ValidateRaw(&wildcard); err == nil {
+		t.Fatal("expected wildcard advertise error")
+	}
+	ambiguous := DefaultConfig()
+	ambiguous.Discovery.Peers = []PeerConfig{{ID: "a", Address: "a:1"}}
+	ambiguous.Discovery.StatefulSetName = "sts"
+	ambiguous.Discovery.HeadlessService = "svc"
+	ambiguous.Discovery.Namespace = "ns"
+	if err := ValidateRaw(&ambiguous); err == nil {
+		t.Fatal("expected ambiguous discovery error")
+	}
+	conflict := DefaultConfig()
+	conflict.BindAddr = "127.0.0.1:9001"
+	conflict.Discovery.RaftPort = 9002
+	if err := ValidateRaw(&conflict); err == nil {
+		t.Fatal("expected explicit port conflict")
+	}
+}
+
+func TestApplyDefaultsDerivesRaftPort(t *testing.T) {
+	cfg := Config{BindAddr: "127.0.0.1:9123"}
+	ApplyDefaults(&cfg)
+	if cfg.Discovery.RaftPort != 9123 {
+		t.Fatalf("raft port = %d", cfg.Discovery.RaftPort)
 	}
 }
 

@@ -9,20 +9,20 @@ type StaticPeerResolver struct {
 	cfg Config
 }
 
-// Resolve returns the explicit peers, inserting self when missing.
+// Resolve returns the explicit peers in canonical (sorted, deduplicated)
+// order, inserting self when missing. Canonical ordering ensures every node
+// selects the same bootstrap candidate.
 func (r *StaticPeerResolver) Resolve() ([]Peer, error) {
 	peers := make([]Peer, 0, len(r.cfg.Peers)+1)
 	peers = append(peers, r.cfg.Peers...)
-	if _, err := r.matchSelf(); err == nil {
-		return peers, nil
+	if _, err := r.matchSelf(); err != nil {
+		self, synthErr := r.synthesizeSelf()
+		if synthErr != nil {
+			return nil, synthErr
+		}
+		peers = append(peers, self)
 	}
-	self, err := r.synthesizeSelf()
-	if err != nil {
-		return nil, err
-	}
-	peers = append(peers, self)
-	sortPeers(peers)
-	return peers, nil
+	return CanonicalPeers(peers)
 }
 
 // Self returns this node's peer entry.

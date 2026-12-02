@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"fmt"
 	"os"
 )
@@ -33,7 +34,20 @@ func (r *DNSPeerResolver) Resolve() ([]Peer, error) {
 		host := fmt.Sprintf("%s-%d", cfg.StatefulSetName, i)
 		peers = append(peers, Peer{ID: host, Address: podAddress(&cfg, r.clusterDomain, host)})
 	}
-	return peers, nil
+	return CanonicalPeers(peers)
+}
+
+// ResolveDesiredPeers implements DesiredPeerSource. The generation is the
+// configured replica count for the static DNS resolver.
+func (r *DNSPeerResolver) ResolveDesiredPeers(ctx context.Context) ([]Peer, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	peers, err := r.Resolve()
+	if err != nil {
+		return nil, 0, err
+	}
+	return peers, int64(r.cfg.Replicas), nil
 }
 
 // Self returns this node's peer entry.

@@ -340,6 +340,63 @@ func TestStaticSynthesizeSelf(t *testing.T) {
 	}
 }
 
+func TestCanonicalPeersRejectsDuplicatesAndEmpty(t *testing.T) {
+	if _, err := CanonicalPeers([]Peer{{ID: "", Address: "a:1"}}); err == nil {
+		t.Fatal("expected empty id error")
+	}
+	if _, err := CanonicalPeers([]Peer{{ID: "a", Address: ""}}); err == nil {
+		t.Fatal("expected empty address error")
+	}
+	if _, err := CanonicalPeers([]Peer{{ID: "a", Address: "a:1"}, {ID: "a", Address: "b:1"}}); err == nil {
+		t.Fatal("expected duplicate id error")
+	}
+	if _, err := CanonicalPeers([]Peer{{ID: "a", Address: "x:1"}, {ID: "b", Address: "x:1"}}); err == nil {
+		t.Fatal("expected duplicate address error")
+	}
+	peers, err := CanonicalPeers([]Peer{{ID: "b", Address: "b:1"}, {ID: "a", Address: "a:1"}})
+	if err != nil || peers[0].ID != "a" {
+		t.Fatalf("peers = %+v err=%v", peers, err)
+	}
+}
+
+type fixedResolver struct {
+	peers []Peer
+	self  Peer
+}
+
+func (r fixedResolver) Resolve() ([]Peer, error) { return r.peers, nil }
+func (r fixedResolver) Self() (Peer, error)      { return r.self, nil }
+
+func TestResolveBootstrapStateIdentityMismatch(t *testing.T) {
+	resolver := fixedResolver{
+		peers: []Peer{{ID: "self", Address: "self:1"}, {ID: "other", Address: "other:1"}},
+		self:  Peer{ID: "self", Address: "self:1"},
+	}
+	cfg := &Config{NodeID: "configured"}
+	if _, _, err := ResolveBootstrapState(cfg, resolver, t.TempDir()); err == nil {
+		t.Fatal("expected configured/resolver identity mismatch")
+	}
+	dup := fixedResolver{
+		peers: []Peer{{ID: "a", Address: "a:1"}, {ID: "a", Address: "b:1"}},
+		self:  Peer{ID: "a", Address: "a:1"},
+	}
+	if _, _, err := ResolveBootstrapState(&Config{NodeID: "a"}, dup, t.TempDir()); err == nil {
+		t.Fatal("expected duplicate peer error")
+	}
+}
+
+func TestDeriveAdvertiseAddressRejectsWildcard(t *testing.T) {
+	if _, err := DeriveAdvertiseAddr(&Config{AdvertiseAddr: "0.0.0.0:1"}, "host"); err == nil {
+		t.Fatal("expected wildcard error")
+	}
+	if _, err := DeriveAdvertiseAddr(&Config{AdvertiseAddr: ":1"}, "host"); err == nil {
+		t.Fatal("expected empty host error")
+	}
+	if got, err := DeriveAdvertiseAddr(&Config{BindAddr: "127.0.0.1:9001"}, "host"); err != nil || got != "127.0.0.1:9001" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
+
 func TestDNSSelfUsesHostname(t *testing.T) {
 	r := &DNSPeerResolver{cfg: Config{StatefulSetName: "sts", HeadlessService: "h", Namespace: "n", AdvertiseAddr: "a:1"}}
 	self, err := r.Self()

@@ -3,6 +3,7 @@
 package discovery
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -25,6 +26,13 @@ type Peer struct {
 type PeerResolver interface {
 	Resolve() ([]Peer, error)
 	Self() (Peer, error)
+}
+
+// DesiredPeerSource supplies the live desired peer set together with a
+// monotonically increasing generation for the backing specification. A read
+// error must never be interpreted as an empty desired set.
+type DesiredPeerSource interface {
+	ResolveDesiredPeers(ctx context.Context) (peers []Peer, generation int64, err error)
 }
 
 // Config drives peer discovery.
@@ -96,15 +104,62 @@ func PodOrdinal(host, statefulSetName string) (int, bool) {
 	return n, true
 }
 
-// DeriveAdvertiseAddr computes this node's advertise address.
+// DeriveAdvertiseAddr computes this node's advertise address. Wildcard
+// advertised addresses are rejected because peers cannot dial them.
 func DeriveAdvertiseAddr(cfg *Config, hostname string) (string, error) {
 	if cfg.AdvertiseAddr != "" {
+		if isWildcardHost(cfg.AdvertiseAddr) {
+			return "", fmt.Errorf("discovery: advertise_addr %q is a wildcard address", cfg.AdvertiseAddr)
+		}
 		return cfg.AdvertiseAddr, nil
 	}
 	if _, ok := PodOrdinal(hostname, cfg.StatefulSetName); ok && cfg.HeadlessService != "" && cfg.Namespace != "" {
-		return podAddress(cfg, cfg.ClusterDomain, hostname), nil
+		addr := podAddress(cfg, cfg.ClusterDomain, hostname)
+		if isWildcardHost(addr) {
+			return "", fmt.Errorf("discovery: derived advertise_addr %q is a wildcard address", addr)
+		}
+		return addr, nil
 	}
-	return deriveBindHost(cfg.BindAddr, raftPort(cfg)), nil
+	addr := deriveBindHost(cfg.BindAddr, raftPort(cfg))
+	if isWildcardHost(addr) {
+		return "", fmt.Errorf("discovery: derived advertise_addr %q is a wildcard address", addr)
+	}
+	return addr, nil
+}
+
+func isWildcardHost(addr string) bool {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	return host == "" || host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
+// CanonicalPeers returns peers sorted by ID with duplicate IDs rejected. This
+// makes bootstrap candidate selection deterministic across nodes.
+func CanonicalPeers(peers []Peer) ([]Peer, error) {
+	out := make([]Peer, 0, len(peers))
+	seen := make(map[string]struct{}, len(peers))
+	addrSeen := make(map[string]string, len(peers))
+	for _, peer := range peers {
+		if peer.ID == "" {
+			return nil, fmt.Errorf("discovery: peer has an empty id")
+		}
+		if peer.Address == "" {
+			return nil, fmt.Errorf("discovery: peer %q has an empty address", peer.ID)
+		}
+		if _, ok := seen[peer.ID]; ok {
+			return nil, fmt.Errorf("discovery: duplicate peer id %q", peer.ID)
+		}
+		if other, ok := addrSeen[peer.Address]; ok {
+			return nil, fmt.Errorf("discovery: peers %q and %q share address %q", other, peer.ID, peer.Address)
+		}
+		seen[peer.ID] = struct{}{}
+		addrSeen[peer.Address] = peer.ID
+		out = append(out, peer)
+	}
+	sortPeers(out)
+	return out, nil
 }
 
 // PodSANs returns the DNS and IP SANs for this pod's leaf certificate.
@@ -150,20 +205,51 @@ func ServerCertFQDNSANs(cfg *Config, hostname string) []string {
 // bootstraps, preventing split-brain (CWE-693).
 func ResolveBootstrapState(cfg *Config, resolver PeerResolver, dir string) (nodeID string, shouldBootstrap bool, err error) {
 	shouldBootstrap = true
+	nodeID = cfg.NodeID
 	if resolver != nil {
+		self, selfErr := resolver.Self()
+		if selfErr != nil {
+			// A resolver that cannot identify self must never fall back to a
+			// freshly generated identity, which would create a split cluster.
+			return "", false, fmt.Errorf("resolve self: %w", selfErr)
+		}
+		if cfg.NodeID != "" && self.ID != "" && cfg.NodeID != self.ID {
+			return "", false, fmt.Errorf("discovery: configured node_id %q disagrees with resolver self id %q", cfg.NodeID, self.ID)
+		}
+		if nodeID == "" {
+			nodeID = self.ID
+		}
+		if nodeID == "" {
+			nodeID, err = loadOrGenerateNodeID(dir)
+			if err != nil {
+				return "", false, err
+			}
+		}
 		resolved, resolveErr := resolver.Resolve()
 		if resolveErr != nil {
 			return "", false, fmt.Errorf("resolve peers: %w", resolveErr)
 		}
-		if self, selfErr := resolver.Self(); selfErr == nil && len(resolved) > 0 {
-			shouldBootstrap = self.ID == resolved[0].ID
+		// A single-node resolver may not know this node's generated identity.
+		for i := range resolved {
+			if resolved[i].ID == "" {
+				resolved[i].ID = nodeID
+			}
 		}
-	}
-	nodeID = cfg.NodeID
-	if nodeID == "" && resolver != nil {
-		if self, selfErr := resolver.Self(); selfErr == nil {
-			nodeID = self.ID
+		canonical, canonErr := CanonicalPeers(resolved)
+		if canonErr != nil {
+			return "", false, canonErr
 		}
+		present := false
+		for _, peer := range canonical {
+			if peer.ID == nodeID {
+				present = true
+				break
+			}
+		}
+		if !present {
+			return "", false, fmt.Errorf("discovery: self id %q is not present in the desired peer set", nodeID)
+		}
+		shouldBootstrap = nodeID == canonical[0].ID
 	}
 	if nodeID == "" {
 		nodeID, err = loadOrGenerateNodeID(dir)

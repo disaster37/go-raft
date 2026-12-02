@@ -47,6 +47,9 @@ func LoadFromFile(configFile string, envPrefix string) (*Config, error) {
 	if err := DecodeSettings(collectSettings(v, raw), &cfg); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
+	if err := ValidateRaw(&cfg); err != nil {
+		return nil, err
+	}
 	ApplyDefaults(&cfg)
 	return &cfg, nil
 }
