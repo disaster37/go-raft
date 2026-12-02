@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,44 @@ import (
 	"github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/internal/fileutil"
 )
+
+// ErrGenerationMissing indicates the durable cluster generation is absent.
+var ErrGenerationMissing = errors.New("cluster generation is not present")
+
+// HasExistingState reports whether the data dir already contains Raft state
+// for this backend. It is checked before opening the store so recovery and
+// clean-rejoin decisions happen before any file is locked.
+func HasExistingState(dir, nodeID string, backend config.StorageBackendType) (bool, error) {
+	if dir == "" {
+		return false, fmt.Errorf("has existing state: empty dir")
+	}
+	var candidates []string
+	switch backend {
+	case config.StorageBackendInmem:
+		return false, nil
+	case config.StorageBackendSharedBolt:
+		name := nodeID
+		if name == "" {
+			name = "raft"
+		}
+		candidates = []string{filepath.Join(dir, fmt.Sprintf("%s.db", name))}
+	default:
+		candidates = []string{filepath.Join(dir, "raft.db")}
+	}
+	for _, path := range candidates {
+		if _, err := os.Stat(path); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, fmt.Errorf("stat %s: %w", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "snapshots")); err == nil {
+		return true, nil
+	} else if !os.IsNotExist(err) {
+		return false, fmt.Errorf("stat snapshots: %w", err)
+	}
+	return false, nil
+}
 
 // Backend bundles the Raft log, stable, and snapshot stores.
 type Backend interface {

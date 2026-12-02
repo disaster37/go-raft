@@ -3,12 +3,16 @@ package keyring
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/disaster37/go-raft/config"
+	"github.com/disaster37/go-raft/internal/fileutil"
 	"github.com/disaster37/go-raft/observ"
 	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/storage"
@@ -24,6 +28,9 @@ var (
 // ManagerConfig configures a keyring Manager.
 type ManagerConfig struct {
 	Dir              string
+	CachePath        string
+	ClusterID        string
+	Generation       uint64
 	PKIMode          config.PKIMode
 	NodeCommonName   string
 	Organization     string
@@ -37,16 +44,37 @@ type ManagerConfig struct {
 	DisconnectOnSwap func()
 	Logger           observ.Logger
 	Metrics          observ.MetricsCollector
+	// Notification runs after a keyring has been durably installed. It is
+	// invoked asynchronously and receives the actual installed state.
+	Notification func(*TLSKeyring)
+}
+
+// InstallOptions tunes one keyring installation.
+type InstallOptions struct {
+	// Source is a short diagnostic label (cache, secret, fsm, legacy).
+	Source string
+	// SkipCache disables durable cache publication (used by tests).
+	SkipCache bool
+}
+
+// InstallResult reports the outcome of InstallTLSKeyring.
+type InstallResult struct {
+	Installed bool
+	Keyring   *TLSKeyring
+	Digest    string
 }
 
 // Manager bridges the replicated FSM keyring and the transport's
 // DynamicTLSProvider.
 type Manager struct {
-	cfg       ManagerConfig
-	mu        sync.RWMutex
-	current   *TLSKeyring
-	bootstrap *x509.Certificate
-	dropped   bool
+	cfg ManagerConfig
+
+	applyMu sync.Mutex
+	mu      sync.RWMutex
+	current *TLSKeyring
+	digest  string
+	err     string
+	dropped bool
 }
 
 // NewManager returns a keyring manager.
@@ -55,7 +83,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		return nil, fmt.Errorf("keyring manager: TLS provider is required")
 	}
 	if cfg.PKIMode == "" {
-		cfg.PKIMode = config.PKIModeSharedCA
+		cfg.PKIMode = config.PKIModeSelfSigned
 	}
 	if cfg.LeafValidity <= 0 {
 		cfg.LeafValidity = 365 * 24 * time.Hour
@@ -63,127 +91,280 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if cfg.SafetyMargin <= 0 {
 		cfg.SafetyMargin = pki.DefaultSafetyMargin
 	}
+	if cfg.CachePath == "" && cfg.Dir != "" {
+		cfg.CachePath = CachePath(cfg.Dir)
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = observ.NewNoopLogger()
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = observ.NewNoopMetrics()
 	}
-	return &Manager{cfg: cfg, bootstrap: cfg.BootstrapCACert}, nil
-}
-
-// SetTLSKeyring installs a replicated keyring and updates the TLS provider.
-func (m *Manager) SetTLSKeyring(kr *TLSKeyring) error {
-	if kr == nil {
-		return fmt.Errorf("set keyring: nil keyring")
-	}
-	if err := kr.Validate(); err != nil {
-		return fmt.Errorf("set keyring: %w", err)
-	}
-	m.mu.Lock()
-	if m.current != nil && m.current.Term == kr.Term && m.current.AppliedIndex == kr.AppliedIndex {
-		m.mu.Unlock()
-		return nil
-	}
-	m.mu.Unlock()
-	return m.applyKeyring(kr)
+	return &Manager{cfg: cfg}, nil
 }
 
 func (m *Manager) applyKeyring(kr *TLSKeyring) error {
-	active := kr.GetActive()
-	if active == nil {
-		return fmt.Errorf("keyring has no active key")
+	_, err := m.InstallTLSKeyring(kr, InstallOptions{Source: "legacy"})
+	return err
+}
+
+// SetTLSKeyring installs a replicated keyring. It is the compatibility
+// wrapper around InstallTLSKeyring.
+func (m *Manager) SetTLSKeyring(kr *TLSKeyring) error {
+	_, err := m.InstallTLSKeyring(kr, InstallOptions{Source: "legacy"})
+	return err
+}
+
+// InstallTLSKeyring durably installs kr and updates the TLS provider. A stale
+// version is ignored; equal version with a different digest is divergence. A
+// persistence or preparation failure leaves the previous provider state
+// untouched and records an installation error.
+func (m *Manager) InstallTLSKeyring(kr *TLSKeyring, opts InstallOptions) (InstallResult, error) {
+	if kr == nil {
+		return InstallResult{}, fmt.Errorf("install keyring: nil keyring")
 	}
-	pool, err := m.trustedPool(kr)
+	if err := kr.Validate(); err != nil {
+		return InstallResult{}, fmt.Errorf("install keyring: %w", err)
+	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	digest, err := kr.CanonicalDigest(m.cfg.ClusterID)
 	if err != nil {
-		return err
+		return InstallResult{}, err
 	}
-	activeLeaf, allLeaves, err := m.leavesFor(kr, active)
+
+	m.mu.RLock()
+	current := m.current
+	currentDigest := m.digest
+	currentErr := m.err
+	m.mu.RUnlock()
+
+	if current != nil {
+		switch kr.CompareVersion(current) {
+		case -1:
+			// A stale snapshot or delayed Secret must never downgrade the
+			// transport view.
+			return InstallResult{Keyring: current.Clone(), Digest: currentDigest}, nil
+		case 0:
+			if digest != currentDigest {
+				err := fmt.Errorf("keyring divergence at term=%d index=%d", kr.Term, kr.AppliedIndex)
+				m.recordError(err)
+				return InstallResult{Keyring: current.Clone(), Digest: currentDigest}, err
+			}
+			if currentErr == "" {
+				return InstallResult{Keyring: current.Clone(), Digest: currentDigest}, nil
+			}
+			// Retry a previously failed installation of the same state.
+		}
+	}
+
+	cloned := kr.Clone()
+	view, activeLeaf, err := m.buildView(cloned)
 	if err != nil {
-		return err
+		m.recordError(err)
+		return InstallResult{}, err
 	}
+
+	if !opts.SkipCache {
+		if err := m.persist(cloned, activeLeaf); err != nil {
+			m.recordError(err)
+			return InstallResult{}, err
+		}
+	}
+
+	m.cfg.TLSProvider.UpdateKeyringViewV2(view)
 
 	m.mu.Lock()
 	previous := m.current
-	m.current = kr.Clone()
+	m.current = cloned
+	m.digest = digest
+	m.err = ""
 	m.mu.Unlock()
 
-	m.cfg.TLSProvider.UpdateKeyringView(activeLeaf, allLeaves, pool)
-	if previous != nil && previous.ActiveKeyID != kr.ActiveKeyID && m.cfg.DisconnectOnSwap != nil {
+	if previous != nil && previous.ActiveKeyID != cloned.ActiveKeyID && m.cfg.DisconnectOnSwap != nil {
 		m.cfg.DisconnectOnSwap()
 	}
-	m.cfg.Metrics.SetKeyringTerm(kr.Term)
-	m.cfg.Metrics.SetKeyringActiveKeyAgeSeconds(time.Since(active.CreatedTime).Seconds())
+	active := cloned.GetActive()
+	m.cfg.Metrics.SetKeyringTerm(cloned.Term)
+	if active != nil {
+		m.cfg.Metrics.SetKeyringActiveKeyAgeSeconds(time.Since(active.CreatedTime).Seconds())
+	}
+	if extended, ok := m.cfg.Metrics.(observ.ExtendedMetricsCollector); ok {
+		extended.SetInstalledKeyring(cloned.Term, cloned.AppliedIndex, digest)
+		extended.SetRotationPhase(string(cloned.Phase()))
+	}
 	m.cfg.Logger.Info("tls keyring installed", map[string]any{
-		"term":          kr.Term,
-		"active_key_id": kr.ActiveKeyID,
-		"keys":          len(kr.Keys),
+		"term":          cloned.Term,
+		"applied_index": cloned.AppliedIndex,
+		"active_key_id": cloned.ActiveKeyID,
+		"digest":        digest,
+		"phase":         string(cloned.Phase()),
+		"source":        opts.Source,
+		"keys":          len(cloned.Keys),
 	})
+	if m.cfg.Notification != nil {
+		notification := cloned.Clone()
+		go m.cfg.Notification(notification)
+	}
+	return InstallResult{Installed: true, Keyring: cloned.Clone(), Digest: digest}, nil
+}
+
+func (m *Manager) recordError(err error) {
+	m.mu.Lock()
+	m.err = err.Error()
+	m.mu.Unlock()
+	if extended, ok := m.cfg.Metrics.(observ.ExtendedMetricsCollector); ok {
+		extended.IncKeyringInstallFailures()
+	}
+	m.cfg.Logger.Warn("tls keyring installation failed", map[string]any{"error": err.Error()})
+}
+
+func (m *Manager) persist(kr *TLSKeyring, activeLeaf tls.Certificate) error {
+	if m.cfg.Dir != "" {
+		if err := fileutil.EnsureDir0700(m.cfg.Dir); err != nil {
+			return err
+		}
+		leafPEM, err := encodeLeafPEM(activeLeaf)
+		if err != nil {
+			return err
+		}
+		if err := fileutil.AtomicWriteFile0600(filepath.Join(m.cfg.Dir, "leaf.pem"), leafPEM); err != nil {
+			return fmt.Errorf("write active leaf: %w", err)
+		}
+	}
+	if m.cfg.CachePath != "" && m.cfg.ClusterID != "" {
+		if err := SaveCache(m.cfg.CachePath, m.cfg.ClusterID, m.cfg.Generation, kr); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (m *Manager) trustedPool(kr *TLSKeyring) (*x509.CertPool, error) {
-	pool := x509.NewCertPool()
+func encodeLeafPEM(leaf tls.Certificate) ([]byte, error) {
+	if len(leaf.Certificate) == 0 || leaf.PrivateKey == nil {
+		return nil, fmt.Errorf("active leaf has no certificate or private key")
+	}
+	var out []byte
+	for _, der := range leaf.Certificate {
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leaf.PrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("marshal active leaf key: %w", err)
+	}
+	out = append(out, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})...)
+	return out, nil
+}
+
+// buildView prepares every presentation leaf and trust root before any side
+// effect. SharedCA leaves are derived per CA; self-signed leaves use the key
+// certificate directly.
+func (m *Manager) buildView(kr *TLSKeyring) (transport.KeyringView, tls.Certificate, error) {
+	caPool := x509.NewCertPool()
+	selfSigned := make(map[string]string)
+	leaves := make([]transport.KeyringLeaf, 0, len(kr.Keys))
+	presentation := kr.PresentationKey()
+	if presentation == nil {
+		return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("keyring has no presentation key")
+	}
+	var presentationLeaf tls.Certificate
 	for _, key := range kr.Keys {
 		if key == nil {
 			continue
 		}
-		if !pool.AppendCertsFromPEM(key.CertPEM) {
-			return nil, fmt.Errorf("key %q has no parseable certificate", key.ID)
+		leaf, err := m.leafForKey(key, kr.ActiveKeyID == key.ID)
+		if err != nil {
+			return transport.KeyringView{}, tls.Certificate{}, err
+		}
+		parsed, parseErr := pki.ParsePEMCert(key.CertPEM)
+		if parseErr != nil {
+			return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("parse key %q certificate: %w", key.ID, parseErr)
+		}
+		switch config.PKIMode(key.PKIMode) {
+		case config.PKIModeSelfSigned:
+			selfSigned[string(parsed.Raw)] = key.ID
+		case config.PKIModeSharedCA:
+			caPool.AddCert(parsed)
+		default:
+			return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("unsupported PKI mode %q", key.PKIMode)
+		}
+		leaves = append(leaves, transport.KeyringLeaf{
+			KeyID:   key.ID,
+			PKIMode: key.PKIMode,
+			Cert:    leaf,
+		})
+		if key.ID == presentation.ID {
+			presentationLeaf = leaf
 		}
 	}
-	m.mu.RLock()
-	bootstrap := m.bootstrap
-	dropped := m.dropped
-	m.mu.RUnlock()
-	if bootstrap != nil && !dropped {
-		pool.AddCert(bootstrap)
+	if len(presentationLeaf.Certificate) == 0 {
+		return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("presentation key %q was not prepared", presentation.ID)
 	}
-	return pool, nil
+	ordered := make([]transport.KeyringLeaf, 0, len(leaves))
+	for _, leaf := range leaves {
+		if leaf.KeyID == presentation.ID {
+			ordered = append(ordered, leaf)
+		}
+	}
+	for _, leaf := range leaves {
+		if leaf.KeyID != presentation.ID {
+			ordered = append(ordered, leaf)
+		}
+	}
+	return transport.KeyringView{
+		Presentation:      presentationLeaf,
+		PresentationKeyID: presentation.ID,
+		Leaves:            ordered,
+		CAPool:            caPool,
+		SelfSignedCerts:   selfSigned,
+		SelfSigned:        len(selfSigned) > 0,
+		ClientAuth:        true,
+	}, presentationLeaf, nil
 }
 
-func (m *Manager) leavesFor(kr *TLSKeyring, active *TLSKey) (tls.Certificate, []tls.Certificate, error) {
-	switch config.PKIMode(active.PKIMode) {
+func (m *Manager) leafForKey(key *TLSKey, active bool) (tls.Certificate, error) {
+	switch config.PKIMode(key.PKIMode) {
 	case config.PKIModeSelfSigned:
-		all := make([]tls.Certificate, 0, len(kr.Keys))
-		var activeLeaf tls.Certificate
-		for _, key := range kr.Keys {
-			leaf, err := m.selfSignedLeaf(key)
-			if err != nil {
-				return tls.Certificate{}, nil, err
-			}
-			all = append(all, leaf)
-			if key.ID == active.ID {
-				activeLeaf = leaf
-			}
-		}
-		return activeLeaf, all, nil
-	case config.PKIModeSharedCA:
-		keyPEM, err := m.unseal(active.KeyPEM)
+		leaf, err := m.selfSignedLeaf(key)
 		if err != nil {
-			return tls.Certificate{}, nil, err
+			return tls.Certificate{}, err
+		}
+		return leaf, nil
+	case config.PKIModeSharedCA:
+		keyPEM, err := m.unseal(key.KeyPEM)
+		if err != nil {
+			return tls.Certificate{}, err
 		}
 		if len(keyPEM) == 0 {
-			return tls.Certificate{}, nil, fmt.Errorf("active shared CA key %q has no private key", active.ID)
+			return tls.Certificate{}, fmt.Errorf("shared CA key %q has no private key", key.ID)
 		}
-		ca, err := newMintingCAFromPEM(active.CertPEM, keyPEM, m.cfg.LeafValidity)
+		ca, err := newMintingCAFromPEM(key.CertPEM, keyPEM, m.cfg.LeafValidity)
 		if err != nil {
-			return tls.Certificate{}, nil, fmt.Errorf("load active CA: %w", err)
+			return tls.Certificate{}, fmt.Errorf("load CA %q: %w", key.ID, err)
 		}
-		certPEM, leafKeyPEM, err := issueOrReuseNodeCert(
-			m.cfg.Dir, ca, m.cfg.NodeCommonName, m.cfg.Organization,
-			m.cfg.DNSNames, m.cfg.IPAddrs, m.cfg.LeafValidity, m.cfg.SafetyMargin,
-		)
+		var certPEM, leafKeyPEM []byte
+		if active && m.cfg.Dir != "" {
+			certPEM, leafKeyPEM, err = issueOrReuseNodeCert(
+				m.cfg.Dir, ca, m.cfg.NodeCommonName, m.cfg.Organization,
+				m.cfg.DNSNames, m.cfg.IPAddrs, m.cfg.LeafValidity, m.cfg.SafetyMargin,
+			)
+		} else {
+			certPEM, leafKeyPEM, err = ca.IssuePeerCertificate(
+				m.cfg.NodeCommonName, m.cfg.Organization,
+				m.cfg.DNSNames, m.cfg.IPAddrs, m.cfg.LeafValidity,
+			)
+		}
 		if err != nil {
-			return tls.Certificate{}, nil, err
+			return tls.Certificate{}, err
 		}
 		leaf, err := x509KeyPair(certPEM, leafKeyPEM)
 		if err != nil {
-			return tls.Certificate{}, nil, fmt.Errorf("parse node leaf: %w", err)
+			return tls.Certificate{}, fmt.Errorf("parse node leaf for key %q: %w", key.ID, err)
 		}
-		return leaf, []tls.Certificate{leaf}, nil
+		return leaf, nil
 	default:
-		return tls.Certificate{}, nil, fmt.Errorf("unsupported PKI mode %q", active.PKIMode)
+		return tls.Certificate{}, fmt.Errorf("unsupported PKI mode %q", key.PKIMode)
 	}
 }
 
@@ -225,16 +406,86 @@ func (m *Manager) CurrentKeyring() *TLSKeyring {
 	return m.current.Clone()
 }
 
-// DropBootstrapTrust removes the bootstrap CA from the trusted pool.
-func (m *Manager) DropBootstrapTrust() {
-	m.mu.Lock()
-	m.bootstrap = nil
-	m.dropped = true
-	current := m.current.Clone()
-	m.mu.Unlock()
-	if current != nil {
-		if err := m.applyKeyring(current); err != nil {
-			m.cfg.Logger.Warn("drop bootstrap trust: reapply keyring failed", map[string]any{"error": err.Error()})
+// InstalledDigest returns the digest of the currently installed keyring.
+func (m *Manager) InstalledDigest() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.digest
+}
+
+// InstallError returns the last durable installation error, if any.
+func (m *Manager) InstallError() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.err
+}
+
+// DropBootstrapTrust is kept for source compatibility. Trust now comes only
+// from the selected keyring, so this is a no-op.
+func (m *Manager) DropBootstrapTrust() {}
+
+// Reset removes durable cache/leaf state and clears the transport view. It is
+// used by intentional recovery and removed-node clean rejoin.
+func (m *Manager) Reset() error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if err := DeleteCache(m.cfg.CachePath); err != nil {
+		return err
+	}
+	if m.cfg.Dir != "" {
+		if err := os.Remove(filepath.Join(m.cfg.Dir, "leaf.pem")); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove active leaf: %w", err)
 		}
+	}
+	m.mu.Lock()
+	m.current = nil
+	m.digest = ""
+	m.err = ""
+	m.mu.Unlock()
+	return nil
+}
+
+// trustedPool returns a pool containing every key certificate. It is retained
+// for compatibility with earlier callers.
+func (m *Manager) trustedPool(kr *TLSKeyring) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	for _, key := range kr.Keys {
+		if key == nil {
+			continue
+		}
+		if !pool.AppendCertsFromPEM(key.CertPEM) {
+			return nil, fmt.Errorf("key %q has no parseable certificate", key.ID)
+		}
+	}
+	m.mu.RLock()
+	bootstrap := m.cfg.BootstrapCACert
+	dropped := m.dropped
+	m.mu.RUnlock()
+	if bootstrap != nil && !dropped {
+		pool.AddCert(bootstrap)
+	}
+	return pool, nil
+}
+
+func (m *Manager) leavesFor(kr *TLSKeyring, active *TLSKey) ([]tls.Certificate, error) {
+	switch config.PKIMode(active.PKIMode) {
+	case config.PKIModeSelfSigned:
+		all := make([]tls.Certificate, 0, len(kr.Keys))
+		for _, key := range kr.Keys {
+			leaf, err := m.selfSignedLeaf(key)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, leaf)
+		}
+		return all, nil
+	case config.PKIModeSharedCA:
+		leaf, err := m.leafForKey(active, true)
+		if err != nil {
+			return nil, err
+		}
+		return []tls.Certificate{leaf}, nil
+	default:
+		return nil, fmt.Errorf("unsupported PKI mode %q", active.PKIMode)
 	}
 }
