@@ -2,11 +2,14 @@ package keyring
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,5 +262,177 @@ func TestManagerStagedPresentationUsesPendingKey(t *testing.T) {
 	}
 	if len(view.Leaves) != 2 || view.Leaves[0].KeyID != newKey.ID {
 		t.Fatalf("leaves not ordered presentation-first: %+v", view.Leaves)
+	}
+}
+
+func stagedKeyringForTest(t *testing.T) *TLSKeyring {
+	t.Helper()
+	now := time.Now().UTC()
+	oldKey := selfSignedKey(t, "old", now)
+	newKey := selfSignedKey(t, "new", now)
+	oldKey.AppliedIndex = 5
+	newKey.AppliedIndex = 7
+	return &TLSKeyring{Keys: []*TLSKey{oldKey, newKey}, ActiveKeyID: oldKey.ID, Term: 2, AppliedIndex: 7}
+}
+
+type recordingGate struct {
+	mu      sync.Mutex
+	allowed bool
+	calls   int
+}
+
+func (g *recordingGate) KeyringInstalled(context.Context, *TLSKeyring, string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls++
+	return g.allowed, nil
+}
+
+// The staged recovery bundle must be published while the gate is still
+// blocked: a node restarting mid-rotation can only obtain the dual-trust
+// STAGED view from the published bundle, and it needs that view before it can
+// receive the STAGED entry and acknowledge it. Publishing only after the gate
+// passes deadlocks the gate on any lagging or restarted server.
+func TestPhasedRotatorPublishesStagedBundleBeforeGatePass(t *testing.T) {
+	applier := &fakeApplier{leader: true, kr: stagedKeyringForTest(t)}
+	gate := &recordingGate{}
+	var publishCalls struct {
+		mu    sync.Mutex
+		count int
+		fail  bool
+		terms []uint64
+	}
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		Applier:        applier,
+		Gate:           gate,
+		BeforeActivate: func(_ context.Context, kr *TLSKeyring) error {
+			publishCalls.mu.Lock()
+			defer publishCalls.mu.Unlock()
+			publishCalls.count++
+			publishCalls.terms = append(publishCalls.terms, kr.Term)
+			if publishCalls.fail {
+				return fmt.Errorf("store outage")
+			}
+			return nil
+		},
+	})
+
+	// Gate blocked: the bundle is still published, exactly once.
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("rotate while blocked: %v", err)
+	}
+	publishCalls.mu.Lock()
+	if publishCalls.count != 1 || applier.kr.Phase() != PhaseStaged {
+		t.Fatalf("publishes=%d phase=%s", publishCalls.count, applier.kr.Phase())
+	}
+	publishCalls.mu.Unlock()
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	publishCalls.mu.Lock()
+	if publishCalls.count != 1 {
+		t.Fatalf("repeated ticks republished: %d", publishCalls.count)
+	}
+	publishCalls.mu.Unlock()
+
+	// Gate passes: activation commits without another publish.
+	gate.mu.Lock()
+	gate.allowed = true
+	gate.mu.Unlock()
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if applier.kr.Phase() != PhaseActiveDual {
+		t.Fatalf("phase = %s", applier.kr.Phase())
+	}
+	publishCalls.mu.Lock()
+	if publishCalls.count != 1 {
+		t.Fatalf("activation republished: %d", publishCalls.count)
+	}
+	publishCalls.mu.Unlock()
+}
+
+// A publication failure aborts only that transition and is retried on the
+// next tick; the STAGED state is never activated without a published bundle.
+func TestPhasedRotatorStagedPublishFailureRetriesAndBlocksActivation(t *testing.T) {
+	applier := &fakeApplier{leader: true, kr: stagedKeyringForTest(t)}
+	gate := &recordingGate{allowed: true}
+	var publishes int
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		Applier:        applier,
+		Gate:           gate,
+		BeforeActivate: func(context.Context, *TLSKeyring) error {
+			publishes++
+			if publishes == 1 {
+				return fmt.Errorf("store outage")
+			}
+			return nil
+		},
+	})
+	if _, err := rotator.RotateOnce(context.Background()); err == nil {
+		t.Fatal("expected publish failure to surface")
+	}
+	if applier.kr.Phase() != PhaseStaged {
+		t.Fatalf("activated without a published bundle: %s", applier.kr.Phase())
+	}
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if applier.kr.Phase() != PhaseActiveDual {
+		t.Fatalf("phase = %s", applier.kr.Phase())
+	}
+	if publishes != 2 {
+		t.Fatalf("publishes = %d", publishes)
+	}
+}
+
+// Phase and presentation must be derived from the durable version metadata,
+// not slice position: a reordered otherwise-identical keyring passes digest
+// validation (the digest sorts keys by ID) and must not flip STAGED to
+// ACTIVE_DUAL or change which key presents.
+func TestPhaseAndPresentationAreOrderInsensitive(t *testing.T) {
+	now := time.Now().UTC()
+	oldKey := selfSignedKey(t, "old", now)
+	newKey := selfSignedKey(t, "new", now)
+	oldKey.AppliedIndex = 5
+	newKey.AppliedIndex = 7
+	ordered := &TLSKeyring{Keys: []*TLSKey{oldKey, newKey}, ActiveKeyID: oldKey.ID, Term: 2, AppliedIndex: 7}
+	reordered := &TLSKeyring{Keys: []*TLSKey{newKey.CloneKey(), oldKey.CloneKey()}, ActiveKeyID: oldKey.ID, Term: 2, AppliedIndex: 7}
+
+	if ordered.Phase() != PhaseStaged || reordered.Phase() != PhaseStaged {
+		t.Fatalf("phases = %s / %s, want STAGED for both", ordered.Phase(), reordered.Phase())
+	}
+	if id := reordered.PresentationKey().ID; id != newKey.ID {
+		t.Fatalf("reordered presentation = %s, want pending key", id)
+	}
+	digestOrdered, err := ordered.CanonicalDigest("cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestReordered, err := reordered.CanonicalDigest("cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if digestOrdered != digestReordered {
+		t.Fatal("reordering must not change the digest (validation cannot catch it)")
+	}
+	// ACTIVE_DUAL is equally order-insensitive.
+	dual := &TLSKeyring{Keys: []*TLSKey{oldKey.CloneKey(), newKey.CloneKey()}, ActiveKeyID: newKey.ID, Term: 3, AppliedIndex: 9}
+	dualReordered := &TLSKeyring{Keys: []*TLSKey{newKey.CloneKey(), oldKey.CloneKey()}, ActiveKeyID: newKey.ID, Term: 3, AppliedIndex: 9}
+	if dual.Phase() != PhaseActiveDual || dualReordered.Phase() != PhaseActiveDual {
+		t.Fatalf("dual phases = %s / %s", dual.Phase(), dualReordered.Phase())
+	}
+	if id := dualReordered.PresentationKey().ID; id != newKey.ID {
+		t.Fatalf("dual reordered presentation = %s, want active key", id)
 	}
 }

@@ -144,8 +144,8 @@ func (p *SecretBootstrapProvider) ClaimBootstrap(ctx context.Context, intent *pk
 	return p.createSecret(ctx, intent)
 }
 
-// BeforeActivate publishes the staged recovery bundle before ACTIVE_DUAL is
-// committed.
+// BeforeActivate publishes the staged recovery bundle while the STAGED state
+// is active and before ACTIVE_DUAL is committed.
 func (p *SecretBootstrapProvider) BeforeActivate(ctx context.Context, staged *keyring.TLSKeyring) error {
 	return p.publishWithStoredIdentity(ctx, staged)
 }

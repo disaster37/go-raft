@@ -54,8 +54,13 @@ type RotatorConfig struct {
 	// TransitionMu is shared with membership reconciliation so a membership
 	// change cannot slip between a successful gate and its transition.
 	TransitionMu *sync.Mutex
-	// BeforeActivate publishes the staged recovery bundle before ACTIVE_DUAL
-	// is committed.
+	// BeforeActivate publishes the staged recovery bundle as soon as the
+	// STAGED state is observed and before ACTIVE_DUAL is committed. Plan §3.2
+	// orders publication before the installation acknowledgements: a node
+	// that restarts while the gate is blocked must be able to load the
+	// dual-trust STAGED state, otherwise its old-only transport view rejects
+	// the leader's pending-key client certificate and it can never receive
+	// the STAGED entry, so the gate could never pass.
 	BeforeActivate func(ctx context.Context, staged *TLSKeyring) error
 	// AfterPrune publishes the final recovery bundle after the old key is
 	// pruned.
@@ -68,6 +73,11 @@ type RotatorConfig struct {
 // PhasedRotator runs the three-phase key/CA rotation loop on the leader.
 type PhasedRotator struct {
 	cfg RotatorConfig
+
+	publishMu           sync.Mutex
+	stagedPublishedTerm uint64
+	stagedPublishedIdx  uint64
+	stagedPublishedDig  string
 }
 
 // NewPhasedRotator returns a phased rotator.
@@ -173,17 +183,20 @@ func (r *PhasedRotator) RotateOnce(ctx context.Context) (time.Time, error) {
 		if err != nil {
 			return time.Time{}, err
 		}
+		// Publish the staged recovery bundle before waiting for installation
+		// acknowledgements. A node restarting while the gate is blocked loads
+		// the dual-trust STAGED state from the published bundle and can then
+		// receive the STAGED entry; without publication its old-only view
+		// rejects the leader and the gate can never pass.
+		if err := r.publishStaged(ctx, kr, digest); err != nil {
+			return time.Time{}, err
+		}
 		ready, err := r.installed(ctx, kr, digest)
 		if err != nil {
 			return time.Time{}, err
 		}
 		if !ready {
 			return time.Time{}, nil
-		}
-		if r.cfg.BeforeActivate != nil {
-			if err := r.cfg.BeforeActivate(ctx, kr.Clone()); err != nil {
-				return time.Time{}, fmt.Errorf("publish staged recovery bundle: %w", err)
-			}
 		}
 		pending := kr.PendingKey()
 		if pending == nil {
@@ -291,6 +304,32 @@ func (r *PhasedRotator) installed(ctx context.Context, kr *TLSKeyring, digest st
 	// Legacy compatibility for external fake appliers that do not implement
 	// the installed-state gate.
 	return r.cfg.Applier.MinFollowerAppliedIndex() >= kr.AppliedIndex, nil
+}
+
+// publishStaged publishes the STAGED recovery bundle exactly once per staged
+// (Term, AppliedIndex, Digest). Repeated ticks while the gate waits on
+// laggards must not hammer the backing store.
+func (r *PhasedRotator) publishStaged(ctx context.Context, kr *TLSKeyring, digest string) error {
+	if r.cfg.BeforeActivate == nil {
+		return nil
+	}
+	r.publishMu.Lock()
+	alreadyPublished := r.stagedPublishedTerm == kr.Term &&
+		r.stagedPublishedIdx == kr.AppliedIndex &&
+		r.stagedPublishedDig == digest
+	r.publishMu.Unlock()
+	if alreadyPublished {
+		return nil
+	}
+	if err := r.cfg.BeforeActivate(ctx, kr.Clone()); err != nil {
+		return fmt.Errorf("publish staged recovery bundle: %w", err)
+	}
+	r.publishMu.Lock()
+	r.stagedPublishedTerm = kr.Term
+	r.stagedPublishedIdx = kr.AppliedIndex
+	r.stagedPublishedDig = digest
+	r.publishMu.Unlock()
+	return nil
 }
 
 func (r *PhasedRotator) clusterID() string {

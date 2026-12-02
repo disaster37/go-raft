@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"testing"
@@ -249,4 +250,125 @@ func expiredKeyView(t *testing.T, key *keyring.TLSKey) transport.KeyringView {
 		SelfSigned:        true,
 		ClientAuth:        true,
 	}
+}
+
+// A STAGED node presents the pending key while trusting old and new. A peer
+// whose durable view is still the settled old key rejects it, so the only way
+// such a peer can ever receive the STAGED entry is to first obtain the
+// dual-trust state out of band — from the published staged recovery bundle.
+// This is the transport-level reason the rotator must publish the STAGED
+// bundle before the installation gate waits for laggards.
+func TestStagedPeerRejectedByOldOnlyPeerUntilBundleLoaded(t *testing.T) {
+	now := time.Now()
+	oldKey, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "old", "org", nil, nil, time.Hour, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "new", "org", nil, nil, time.Hour, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldLeaf, err := tls.X509KeyPair(oldKey.CertPEM, []byte(oldKey.KeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newLeaf, err := tls.X509KeyPair(newKey.CertPEM, []byte(newKey.KeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldParsed, _ := oldKey.ParseCert()
+	newParsed, _ := newKey.ParseCert()
+
+	// The lagging peer: settled old view (presents old, pins old only).
+	lagging := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	lagging.UpdateKeyringViewV2(expiredKeyView(t, oldKey))
+
+	// The STAGED peer: presents the pending key, trusts old and new.
+	staged := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	staged.UpdateKeyringViewV2(transport.KeyringView{
+		Presentation:      newLeaf,
+		PresentationKeyID: newKey.ID,
+		Leaves: []transport.KeyringLeaf{
+			{KeyID: newKey.ID, PKIMode: newKey.PKIMode, Cert: newLeaf},
+			{KeyID: oldKey.ID, PKIMode: oldKey.PKIMode, Cert: oldLeaf},
+		},
+		CAPool: x509.NewCertPool(),
+		SelfSignedCerts: map[string]string{
+			string(oldParsed.Raw): oldKey.ID,
+			string(newParsed.Raw): newKey.ID,
+		},
+		SelfSigned: true,
+		ClientAuth: true,
+	})
+
+	addr, stop := echoProviderServer(t, lagging)
+	defer stop()
+	if err := exchangeProbe(staged, addr, "pod-0.example.svc"); err == nil {
+		t.Fatal("an old-only peer must reject the STAGED peer's pending-key client certificate")
+	} else {
+		t.Logf("old-only peer rejected the STAGED peer as expected: %v", err)
+	}
+
+	// After the lagging peer loads the published STAGED bundle (dual trust)
+	// the same exchange succeeds.
+	laggingView := staged.CurrentKeyringView()
+	lagging.UpdateKeyringViewV2(*laggingView)
+	addr2, stop2 := echoProviderServer(t, lagging)
+	defer stop2()
+	if err := exchangeProbe(staged, addr2, "pod-0.example.svc"); err != nil {
+		t.Fatalf("dual-trust peer rejected the STAGED peer: %v", err)
+	}
+}
+
+// echoProviderServer accepts one connection, completes the TLS handshake,
+// echoes four bytes, and surfaces handshake success only through the echo.
+func echoProviderServer(t *testing.T, provider *transport.DynamicTLSProvider) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		tlsConn := tls.Server(conn, provider.ServerTLSConfig())
+		if err := tlsConn.Handshake(); err != nil {
+			return
+		}
+		buf := make([]byte, 4)
+		_ = tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(tlsConn, buf); err != nil {
+			return
+		}
+		_, _ = tlsConn.Write(buf)
+	}()
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+// exchangeProbe drives one write/read round trip so server-side client
+// certificate rejection (which under TLS 1.3 surfaces only after the client
+// handshake returns) fails the probe.
+func exchangeProbe(provider *transport.DynamicTLSProvider, addr, serverName string) error {
+	conn, err := tls.Dial("tcp", addr, provider.DialTLSConfig(serverName))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		return err
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return err
+	}
+	return nil
 }

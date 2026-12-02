@@ -43,8 +43,10 @@ Rotation is a three-phase replicated state machine derived solely from the
 keyring:
 
 - `STABLE`: `[old]`, active old.
-- `STAGED`: `[old,new]`, active old; the recovery bundle is published before
-  activation.
+- `STAGED`: `[old,new]`, active old; the recovery bundle is published as soon
+  as the STAGED state is observed, before the installation gate waits for
+  acknowledgements. A node restarting mid-rotation therefore loads the
+  dual-trust STAGED state and can still receive the STAGED entry.
 - `ACTIVE_DUAL`: `[old,new]`, active new; both trust roots remain.
 - `STABLE`: `[new]`, active new after the old key is pruned.
 
