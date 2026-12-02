@@ -16,5 +16,11 @@ func FuzzKeyringJSON(f *testing.F) {
 		_ = kr.Validate()
 		_ = kr.Clone()
 		_ = kr.GetActive()
+		_ = kr.Phase()
+		_ = kr.PendingKey()
+		_ = kr.PresentationKey()
+		_ = kr.CompareVersion(&kr)
+		_, _ = kr.CanonicalDigest("fuzz")
+		kr.NormalizeIndexes(42)
 	})
 }

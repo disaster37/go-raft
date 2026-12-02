@@ -171,10 +171,33 @@ func (k *TLSKeyring) CompareVersion(other *TLSKeyring) int {
 	return 0
 }
 
-// Phase derives the rotation phase from durable keyring contents.
+// Phase derives the rotation phase from durable keyring contents. The
+// derivation is order-insensitive: the staged key is always the non-active
+// key, and during STAGED it is newer (higher exact applied index, or later
+// creation time) than the active key. Slice position is only a fallback for
+// legacy keyrings without indexes or usable timestamps, so a reordered
+// otherwise-identical keyring cannot flip the derived phase and with it the
+// presentation key.
 func (k *TLSKeyring) Phase() RotationPhase {
 	if k == nil || len(k.Keys) < 2 {
 		return PhaseStable
+	}
+	active := k.GetActive()
+	pending := k.PendingKey()
+	if active == nil || pending == nil {
+		return PhaseStable
+	}
+	if active.AppliedIndex != 0 && pending.AppliedIndex != 0 && pending.AppliedIndex != active.AppliedIndex {
+		if pending.AppliedIndex > active.AppliedIndex {
+			return PhaseStaged
+		}
+		return PhaseActiveDual
+	}
+	if !pending.CreatedTime.IsZero() && !active.CreatedTime.IsZero() && !pending.CreatedTime.Equal(active.CreatedTime) {
+		if pending.CreatedTime.After(active.CreatedTime) {
+			return PhaseStaged
+		}
+		return PhaseActiveDual
 	}
 	if k.Keys[0] != nil && k.Keys[0].ID == k.ActiveKeyID {
 		return PhaseStaged
@@ -203,10 +226,8 @@ func (k *TLSKeyring) PresentationKey() *TLSKey {
 		return nil
 	}
 	if k.Phase() == PhaseStaged {
-		for i := len(k.Keys) - 1; i >= 0; i-- {
-			if k.Keys[i] != nil {
-				return k.Keys[i]
-			}
+		if pending := k.PendingKey(); pending != nil {
+			return pending
 		}
 	}
 	return k.GetActive()
