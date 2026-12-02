@@ -2,17 +2,21 @@
 
 ## PKI modes
 
-### `shared-ca` (default)
+### `self-signed` (default, Vault-compatible)
+
+Each keyring key is a self-signed certificate generated with a random per-key
+identity. All nodes use the replicated key for presentation. Trust is pinned to
+the exact certificates in the selected keyring; ordinary DNS SAN verification is
+not required. Outbound SNI carries the presentation key ID and server
+certificate selection matches key ID first, active leaf first.
+
+### `shared-ca`
 
 A `goca` root CA signs per-node leaf certificates. The keyring stores the CA
 certificate and (sealed) CA private key. Each node mints or reuses its own
-leaf under the active CA and trusts every CA currently in the keyring.
-
-### `self-signed` (Vault-compatible)
-
-Each keyring key is a self-signed `goca` CA/leaf hybrid certificate with the
-cluster SANs. All nodes use the same active key for dialing and accept every
-key in the keyring.
+per-pod FQDN leaf under the active CA and trusts every CA currently in the
+keyring. SharedCA keeps ordinary CA-chain and hostname verification. Existing
+clusters that explicitly set `shared-ca` never switch modes implicitly.
 
 ## Bootstrap before Raft
 

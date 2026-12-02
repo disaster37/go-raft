@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	raft "github.com/disaster37/go-raft"
@@ -20,42 +22,82 @@ func main() {
 	if namespace == "" {
 		namespace = "default"
 	}
+	podName := os.Getenv("POD_NAME")
+	if podName == "" {
+		hostname, hostErr := os.Hostname()
+		if hostErr != nil {
+			log.Fatal(hostErr)
+		}
+		podName = hostname
+	}
+	statefulSet := envOr("STATEFULSET_NAME", "raft")
+	headless := envOr("HEADLESS_SERVICE", "raft-headless")
+
 	cfg := config.DefaultConfig()
 	cfg.Dir = "/var/lib/raft"
-	cfg.NodeID = os.Getenv("POD_NAME")
+	cfg.NodeID = podName
 	cfg.BindAddr = ":8081"
-	cfg.Discovery.Replicas = 3
-	cfg.Discovery.StatefulSetName = "raft"
-	cfg.Discovery.HeadlessService = "raft-headless"
+	// Replicas only seeds static fallbacks. NodeOptions.DesiredPeers supplies
+	// the live StatefulSet desired set.
+	cfg.Discovery.Replicas = 1
+	cfg.Discovery.StatefulSetName = statefulSet
+	cfg.Discovery.HeadlessService = headless
 	cfg.Discovery.Namespace = namespace
 	cfg.TLS.Enabled = true
 	cfg.TLS.CASecret = "raft-ca"
 	cfg.TLS.AllowAutoCAMultiNode = true
-	cfg.TLS.CABootstrap = os.Getenv("POD_NAME") == "raft-0"
+	config.ApplyDefaults(&cfg)
 
+	desired := k8s.NewDesiredPeerResolver(
+		clientset, namespace, statefulSet, headless, cfg.Discovery.ClusterDomain, cfg.Discovery.RaftPort,
+	)
 	provider := k8s.NewSecretBootstrapProvider(k8s.SecretBootstrapConfig{
 		Clientset:    clientset,
 		Namespace:    namespace,
 		SecretName:   cfg.TLS.CASecret,
-		CABootstrap:  cfg.TLS.CABootstrap,
 		CACommonName: "raft-ca",
 		Organization: "raft",
 		CAValidity:   10 * 365 * 24 * time.Hour,
 		PollTimeout:  cfg.TLS.SecretPollTimeout,
+		PKIMode:      cfg.TLS.PKIMode,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	n, err := raft.NewNode(ctx, &cfg, raft.NodeOptions{BootstrapProvider: provider})
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	n, err := raft.NewNode(ctx, &cfg, raft.NodeOptions{
+		BootstrapProvider: provider,
+		DesiredPeers:      desired,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
 	if err := n.Start(ctx); err != nil {
 		log.Fatal(err)
 	}
-	defer n.Close()
-	if err := n.WaitForLeader(ctx); err != nil {
-		log.Fatal(err)
+	defer func() { _ = n.Close() }()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	if err := n.WaitForLeader(waitCtx); err != nil {
+		log.Fatalf("wait for leader: %v", err)
 	}
-	log.Printf("raft node %s joined the cluster", n.NodeID())
+	log.Printf("raft node %s joined cluster %s", n.NodeID(), n.Stats()["state"])
+
+	<-ctx.Done()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), cfg.TerminationGracePeriod/2)
+	defer drainCancel()
+	mode, err := n.DrainForShutdown(drainCtx)
+	if err != nil {
+		log.Printf("drain failed: %v", err)
+		return
+	}
+	log.Printf("drained: %s", mode)
+}
+
+func envOr(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
 }

@@ -63,7 +63,7 @@ uses `DAGGER_KUBERNETES_RAFT_*`. Dots become underscores
 |---|---|---|---|
 | `enabled` | bool | `false` | Multi-node requires TLS unless insecure is allowed. |
 | `dir` | string | `<dir>/tls` | TLS material directory (`0700`). |
-| `pki_mode` | string | `shared-ca` | `shared-ca` or `self-signed`. |
+| `pki_mode` | string | `self-signed` | `self-signed` or `shared-ca`. Existing clusters should pin `shared-ca` until migrated. |
 | `validity` | duration | `8760h` | Leaf validity. |
 | `ca_validity` | duration | `262800h` | CA validity (clamped to 10 years by `goca`). |
 | `safety_margin` | duration | `168h` | Re-issue window before expiry. |

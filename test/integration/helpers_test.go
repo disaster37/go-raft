@@ -100,6 +100,7 @@ func newTestClusterWithConfig(t *testing.T, count, startCount int, tlsEnabled, r
 		cfg.Autopilot.StabilizationTime = 100 * time.Millisecond
 		cfg.TLS.Enabled = tlsEnabled
 		cfg.AllowInsecureMultiNode = true
+		cfg.TLS.PKIMode = config.PKIModeSharedCA
 		cfg.TLS.AllowAutoCAMultiNode = true
 		cfg.TLS.CASecret = "test-ca"
 		cfg.TLS.KeyringRotationEnabled = rotation
@@ -176,9 +177,20 @@ func startTestNode(t *testing.T, n *testNode) {
 
 func restartTestNode(t *testing.T, n *testNode) {
 	t.Helper()
-	ln, err := net.Listen("tcp", n.addr)
-	if err != nil {
-		t.Fatalf("rebind %s: %v", n.addr, err)
+	var (
+		ln  net.Listener
+		err error
+	)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ln, err = net.Listen("tcp", n.addr)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("rebind %s: %v", n.addr, err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	opts := n.opts
 	opts.CustomListener = ln
