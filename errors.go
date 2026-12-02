@@ -26,4 +26,7 @@ var (
 	ErrConflict = fsm.ErrConflict
 	// ErrNotFound is returned when a requested key does not exist.
 	ErrNotFound = fsm.ErrNotFound
+	// ErrRecoveryUnauthorized is returned when recovery is requested but the
+	// authoritative replica count is unavailable or not 1.
+	ErrRecoveryUnauthorized = errors.New("raft: recovery is not authorized")
 )

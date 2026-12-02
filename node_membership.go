@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	hraft "github.com/hashicorp/raft"
@@ -47,60 +49,54 @@ func (n *Node) RemoveServer(id string, timeout time.Duration) error {
 	return nil
 }
 
-// ReconcileMembership makes the cluster configuration match desired.
+// ReconcileMembership makes the cluster configuration match desired. It
+// performs at most one mutation per call so the caller always re-reads both the
+// desired set and the committed configuration before the next step.
 func (n *Node) ReconcileMembership(desired []discovery.Peer, timeout time.Duration) (added, updated, removed []string, err error) {
 	if !n.IsLeader() {
 		return nil, nil, nil, ErrNotLeader
 	}
+	desired, err = discovery.CanonicalPeers(desired)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := validateOrdinalPrefix(desired); err != nil {
+		return nil, nil, nil, err
+	}
+	sortPeersByOrdinal(desired)
+	n.clusterTransitionMu.Lock()
+	defer n.clusterTransitionMu.Unlock()
+
 	current, err := n.GetConfiguration()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	sort.Slice(desired, func(i, j int) bool { return desired[i].ID < desired[j].ID })
-
 	currentByID := make(map[string]hraft.Server, len(current.Servers))
 	for _, srv := range current.Servers {
 		currentByID[string(srv.ID)] = srv
 	}
 	desiredByID := make(map[string]discovery.Peer, len(desired))
 	for _, p := range desired {
-		if p.ID != "" {
-			desiredByID[p.ID] = p
-		}
+		desiredByID[p.ID] = p
 	}
 
-	for _, p := range desired {
-		if _, ok := currentByID[p.ID]; ok {
-			continue
-		}
-		if n.cfg.Join.CheckPeerResolvable && !n.peerResolvable(p.Address) {
-			n.logger.Warn("skipping unresolvable peer", map[string]any{"peer_id": p.ID, "address": p.Address})
-			continue
-		}
-		if p.NonVoter {
-			err = n.AddNonvoter(p.ID, p.Address, timeout)
-		} else {
-			err = n.AddVoter(p.ID, p.Address, timeout)
-		}
-		if err != nil {
-			return added, updated, removed, err
-		}
-		added = append(added, p.ID)
-	}
-
+	// 1. Address or suffrage changes use native AddVoter/AddNonvoter updates;
+	//    never remove+add for an address change.
 	for _, p := range desired {
 		srv, ok := currentByID[p.ID]
 		if !ok {
 			continue
 		}
-		if string(srv.Address) == p.Address {
+		wantSuffrage := hraft.Voter
+		if p.NonVoter {
+			wantSuffrage = hraft.Nonvoter
+		}
+		if string(srv.Address) == p.Address && srv.Suffrage == wantSuffrage {
 			continue
 		}
 		if n.cfg.Join.CheckPeerResolvable && !n.peerResolvable(p.Address) {
-			continue
-		}
-		if err := n.RemoveServer(p.ID, timeout); err != nil {
-			return added, updated, removed, err
+			n.logger.Warn("skipping unresolvable peer update", map[string]any{"peer_id": p.ID, "address": p.Address})
+			return nil, nil, nil, nil
 		}
 		if p.NonVoter {
 			err = n.AddNonvoter(p.ID, p.Address, timeout)
@@ -108,21 +104,168 @@ func (n *Node) ReconcileMembership(desired []discovery.Peer, timeout time.Durati
 			err = n.AddVoter(p.ID, p.Address, timeout)
 		}
 		if err != nil {
-			return added, updated, removed, err
+			return nil, nil, nil, err
 		}
-		updated = append(updated, p.ID)
+		return nil, []string{p.ID}, nil, nil
 	}
 
+	// 2. Add missing desired servers in ascending ordinal/ID order.
+	for _, p := range desired {
+		if _, ok := currentByID[p.ID]; ok {
+			continue
+		}
+		if n.cfg.Join.CheckPeerResolvable && !n.peerResolvable(p.Address) {
+			n.logger.Warn("skipping unresolvable peer add", map[string]any{"peer_id": p.ID, "address": p.Address})
+			return nil, nil, nil, nil
+		}
+		if p.NonVoter {
+			err = n.AddNonvoter(p.ID, p.Address, timeout)
+		} else {
+			err = n.AddVoter(p.ID, p.Address, timeout)
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return []string{p.ID}, nil, nil, nil
+	}
+
+	// 3. Remove undesired servers in descending order, one committed removal
+	//    per pass, only when the remaining configuration can commit it.
+	var undesired []string
 	for id := range currentByID {
 		if _, ok := desiredByID[id]; ok {
 			continue
 		}
-		if err := n.RemoveServer(id, timeout); err != nil {
-			return added, updated, removed, err
-		}
-		removed = append(removed, id)
+		undesired = append(undesired, id)
 	}
-	return added, updated, removed, nil
+	if len(undesired) == 0 {
+		return nil, nil, nil, nil
+	}
+	sort.Slice(undesired, func(i, j int) bool {
+		return peerOrdinalGreater(undesired[i], undesired[j])
+	})
+	id := undesired[0]
+	if err := n.ensureRemovalSafe(current, currentByID[id]); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := n.RemoveServer(id, timeout); err != nil {
+		return nil, nil, nil, err
+	}
+	return nil, nil, []string{id}, nil
+}
+
+func teamIDOrdinal(id string) (string, int, bool) {
+	idx := strings.LastIndex(id, "-")
+	if idx <= 0 {
+		return "", 0, false
+	}
+	ordinal, err := strconv.Atoi(id[idx+1:])
+	if err != nil || ordinal < 0 {
+		return "", 0, false
+	}
+	return id[:idx], ordinal, true
+}
+
+func sortPeersByOrdinal(peers []discovery.Peer) {
+	sort.SliceStable(peers, func(i, j int) bool {
+		prefixI, ordinalI, okI := teamIDOrdinal(peers[i].ID)
+		prefixJ, ordinalJ, okJ := teamIDOrdinal(peers[j].ID)
+		if okI && okJ {
+			if prefixI != prefixJ {
+				return prefixI < prefixJ
+			}
+			return ordinalI < ordinalJ
+		}
+		if okI != okJ {
+			return okI
+		}
+		return peers[i].ID < peers[j].ID
+	})
+}
+
+func peerOrdinalGreater(a, b string) bool {
+	prefixA, ordinalA, okA := teamIDOrdinal(a)
+	prefixB, ordinalB, okB := teamIDOrdinal(b)
+	if okA && okB && prefixA == prefixB {
+		return ordinalA > ordinalB
+	}
+	return a > b
+}
+
+func validateOrdinalPrefix(peers []discovery.Peer) error {
+	if len(peers) == 0 {
+		return fmt.Errorf("desired peer set is empty")
+	}
+	prefix := ""
+	allOrdinal := true
+	seen := make(map[int]struct{}, len(peers))
+	for _, peer := range peers {
+		idx := strings.LastIndex(peer.ID, "-")
+		if idx <= 0 {
+			allOrdinal = false
+			break
+		}
+		n, err := strconv.Atoi(peer.ID[idx+1:])
+		if err != nil || n < 0 {
+			allOrdinal = false
+			break
+		}
+		currentPrefix := peer.ID[:idx]
+		if prefix == "" {
+			prefix = currentPrefix
+		} else if prefix != currentPrefix {
+			allOrdinal = false
+			break
+		}
+		seen[n] = struct{}{}
+	}
+	if !allOrdinal {
+		return nil
+	}
+	for i := 0; i < len(peers); i++ {
+		if _, ok := seen[i]; !ok {
+			return fmt.Errorf("desired peer set is not a contiguous ordinal prefix: missing %s-%d", prefix, i)
+		}
+	}
+	return nil
+}
+
+func (n *Node) ensureRemovalSafe(configuration hraft.Configuration, target hraft.Server) error {
+	if target.Suffrage != hraft.Voter {
+		return nil
+	}
+	remainingVoters := 0
+	for _, srv := range configuration.Servers {
+		if srv.Suffrage == hraft.Voter && srv.ID != target.ID {
+			remainingVoters++
+		}
+	}
+	if remainingVoters == 0 {
+		return fmt.Errorf("refusing to remove the last voter %s", target.ID)
+	}
+	quorum := remainingVoters/2 + 1
+	healthy := 0
+	for _, srv := range configuration.Servers {
+		if srv.Suffrage != hraft.Voter || srv.ID == target.ID {
+			continue
+		}
+		if string(srv.ID) == n.nodeID {
+			healthy++
+			continue
+		}
+		if n.autopilot == nil {
+			healthy++
+			continue
+		}
+		state, ok := n.autopilot.GetFollowerState(srv.ID)
+		if ok && state.Healthy {
+			healthy++
+		}
+	}
+	if healthy < quorum {
+		return fmt.Errorf("refusing to remove voter %s: %d healthy retained voters, quorum %d", target.ID, healthy, quorum)
+	}
+	return nil
 }
 
 func (n *Node) peerResolvable(address string) bool {
@@ -151,25 +294,62 @@ func (n *Node) StartJoinLoop(ctx context.Context) {
 func (n *Node) startJoinLoop(ctx context.Context) {
 	ticker := time.NewTicker(n.cfg.Join.Interval)
 	defer ticker.Stop()
+	wasLeader := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !n.IsLeader() {
+			leader := n.IsLeader()
+			acquired := leader && !wasLeader
+			wasLeader = leader
+			if !leader || n.draining.Load() {
 				continue
 			}
-			n.ensureKeyring(ctx)
-			desired, err := n.resolver.Resolve()
+			if acquired {
+				n.logger.Info("leadership acquired; refreshing desired membership", map[string]any{"node_id": n.nodeID})
+				if n.rotator != nil {
+					if _, err := n.rotator.RotateOnce(ctx); err != nil {
+						n.logger.Warn("initial keyring seed failed", map[string]any{"error": err.Error()})
+					}
+					if _, err := n.rotator.CheckCommitted(ctx); err != nil {
+						n.logger.Warn("keyring commit check failed", map[string]any{"error": err.Error()})
+					}
+				}
+			}
+			desired, generation, err := n.refreshDesiredPeers(ctx)
 			if err != nil {
 				n.metrics.IncJoinFailures()
-				n.logger.Warn("resolve peers failed", map[string]any{"error": err.Error()})
+				n.logger.Warn("resolve desired peers failed", map[string]any{"error": err.Error()})
 				continue
 			}
 			n.metrics.IncJoinAttempts()
-			if _, _, _, err := n.ReconcileMembership(desired, n.cfg.Join.ReconcileTimeout); err != nil && !errors.Is(err, ErrNotLeader) {
+			if obs, ok := n.metrics.(interface {
+				SetDesiredPeers(generation int64, replicas int)
+			}); ok {
+				obs.SetDesiredPeers(generation, len(desired))
+			}
+			added, updated, removed, err := n.ReconcileMembership(desired, n.cfg.Join.ReconcileTimeout)
+			if err != nil && !errors.Is(err, ErrNotLeader) {
 				n.metrics.IncJoinFailures()
 				n.logger.Warn("reconcile membership failed", map[string]any{"error": err.Error()})
+				continue
+			}
+			if len(added)+len(updated)+len(removed) > 0 {
+				if obs, ok := n.metrics.(interface {
+					ObserveMembershipTransition(action string, count int)
+				}); ok {
+					if len(added) > 0 {
+						obs.ObserveMembershipTransition("add", len(added))
+					}
+					if len(updated) > 0 {
+						obs.ObserveMembershipTransition("update", len(updated))
+					}
+					if len(removed) > 0 {
+						obs.ObserveMembershipTransition("remove", len(removed))
+					}
+				}
+				n.logger.Info("membership reconciled", map[string]any{"added": added, "updated": updated, "removed": removed})
 			}
 		}
 	}
@@ -180,32 +360,6 @@ func (n *Node) seedKeyring(context.Context) (*keyring.TLSKeyring, error) {
 		return nil, nil
 	}
 	return keyring.KeyringFromBootstrapCA(n.cfg.TLS.PKIMode, n.bootstrap, n.opts.Sealer, time.Now())
-}
-
-func (n *Node) ensureKeyring(ctx context.Context) {
-	if !n.cfg.TLS.KeyringRotationEnabled || n.keyringManager == nil || n.fsm == nil {
-		return
-	}
-	kr := n.fsm.Keyring()
-	if kr == nil {
-		seeded, err := n.seedKeyring(ctx)
-		if err != nil {
-			n.logger.Warn("seed keyring failed", map[string]any{"error": err.Error()})
-			return
-		}
-		if seeded == nil {
-			return
-		}
-		if _, err := n.ApplyKeyring(ctx, seeded); err != nil {
-			n.logger.Warn("apply initial keyring failed", map[string]any{"error": err.Error()})
-			return
-		}
-		n.logger.Info("seeded in-band TLS keyring", map[string]any{"term": seeded.Term})
-		return
-	}
-	if kr.Term >= 3 && !n.bootstrapDropped.Swap(true) {
-		n.keyringManager.DropBootstrapTrust()
-	}
 }
 
 func (n *Node) startRemovedChecker(ctx context.Context) {
@@ -222,6 +376,9 @@ func (n *Node) startRemovedChecker(ctx context.Context) {
 			}
 			if n.wasMember.Load() && n.IsRemoved() && !n.removed.Swap(true) {
 				n.logger.Warn("node removed from cluster", map[string]any{"node_id": n.nodeID})
+				if err := n.persistTombstone(); err != nil {
+					n.logger.Warn("persist removal tombstone failed", map[string]any{"error": err.Error()})
+				}
 				if n.opts.RemovedCallback != nil {
 					n.opts.RemovedCallback()
 				}

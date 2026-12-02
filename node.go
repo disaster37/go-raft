@@ -2,15 +2,18 @@ package raft
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +56,13 @@ type NodeOptions struct {
 	RemovedCallback        func()
 	RestoreCallback        func(ctx context.Context) error
 	CustomListener         net.Listener
+	// DesiredPeers supplies the live desired membership. When set, it is the
+	// single membership authority and autopilot dead-server cleanup is
+	// disabled.
+	DesiredPeers discovery.DesiredPeerSource
+	// OnKeyringInstalled is a nonblocking notification invoked with the
+	// actually installed keyring.
+	OnKeyringInstalled func(*keyring.TLSKeyring)
 }
 
 // Node manages the full lifecycle of a HashiCorp Raft instance, storage
@@ -92,11 +102,24 @@ type Node struct {
 	closeErr  error
 	closed    atomic.Bool
 
-	started          atomic.Bool
-	removed          atomic.Bool
-	wasMember        atomic.Bool
-	keyringReady     atomic.Bool
-	bootstrapDropped atomic.Bool
+	started      atomic.Bool
+	removed      atomic.Bool
+	wasMember    atomic.Bool
+	keyringReady atomic.Bool
+
+	clusterID           string
+	generation          uint64
+	incarnation         uint64
+	preloadedKeyring    *keyring.TLSKeyring
+	preloadSource       string
+	keyringStore        keyring.Store
+	desired             discovery.DesiredPeerSource
+	bootstrapAuthorized bool
+	cleanRejoined       bool
+
+	draining atomic.Bool
+
+	clusterTransitionMu sync.Mutex
 }
 
 // NewNode constructs a Node. Start must be called to open storage and start
@@ -106,6 +129,9 @@ func NewNode(ctx context.Context, cfg *config.Config, opts NodeOptions) (*Node, 
 		return nil, fmt.Errorf("%w: config is nil", ErrInvalidConfig)
 	}
 	cfgCopy := *cfg
+	if err := config.ValidateRaw(&cfgCopy); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
 	config.ApplyDefaults(&cfgCopy)
 	if err := config.Validate(&cfgCopy, opts.BootstrapProvider != nil); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
@@ -123,14 +149,27 @@ func NewNode(ctx context.Context, cfg *config.Config, opts NodeOptions) (*Node, 
 		resolver = discovery.NewPeerResolver(discoveryConfig(&cfgCopy))
 	}
 	n := &Node{
-		cfg:      &cfgCopy,
-		opts:     opts,
-		logger:   logger,
-		metrics:  metrics,
-		resolver: resolver,
+		cfg:         &cfgCopy,
+		opts:        opts,
+		logger:      logger,
+		metrics:     metrics,
+		resolver:    resolver,
+		desired:     opts.DesiredPeers,
+		incarnation: newIncarnation(),
+	}
+	if store, ok := opts.BootstrapProvider.(keyring.Store); ok {
+		n.keyringStore = store
 	}
 	n.ctx, n.cancel = context.WithCancel(ctx)
 	return n, nil
+}
+
+func newIncarnation() uint64 {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return uint64(time.Now().UnixNano())
+	}
+	return binary.BigEndian.Uint64(raw[:])
 }
 
 // NewInmemNode creates and starts a single-node in-memory Raft node.
@@ -212,14 +251,64 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		return fmt.Errorf("chmod data dir %s: %w", dir, err)
 	}
 
-	nodeID, shouldBootstrap, err := discovery.ResolveBootstrapState(discoveryConfig(n.cfg), n.resolver, dir)
+	var (
+		nodeID          string
+		shouldBootstrap bool
+	)
+	if n.desired != nil {
+		nodeID, shouldBootstrap, err = n.resolveBootstrapStateWithDesired(ctx)
+	} else {
+		nodeID, shouldBootstrap, err = discovery.ResolveBootstrapState(discoveryConfig(n.cfg), n.resolver, dir)
+	}
 	if err != nil {
 		return fmt.Errorf("resolve bootstrap state: %w", err)
 	}
 	n.nodeID = nodeID
 	n.shouldBootstrap = shouldBootstrap
 
-	effectiveRecovery, clusterGen, err := n.applyGenerationFencing(ctx)
+	hostname, _ := os.Hostname()
+	advertise, err := discovery.DeriveAdvertiseAddr(discoveryConfig(n.cfg), hostname)
+	if err != nil {
+		return fmt.Errorf("derive advertise address: %w", err)
+	}
+	n.cfg.AdvertiseAddr = advertise
+
+	if n.opts.Sealer == nil {
+		sealer, sealerErr := storage.LoadOrDeriveAESGCMKeeper(n.cfg.Storage)
+		if sealerErr != nil {
+			return fmt.Errorf("init at-rest sealer: %w", sealerErr)
+		}
+		if sealer != nil {
+			n.opts.Sealer = sealer
+		}
+	}
+
+	hasState, err := storage.HasExistingState(dir, nodeID, n.cfg.Storage.Backend)
+	if err != nil {
+		return err
+	}
+	if err := n.resolveRecoverySource(ctx, hasState); err != nil {
+		return err
+	}
+	if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
+		extended.SetKeyringCacheSource(n.preloadSource)
+	}
+	rejoining := n.hasMatchingTombstone()
+	if err := n.cleanRejoinIfTombstoned(ctx, hasState); err != nil {
+		return err
+	}
+	if rejoining {
+		if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
+			extended.IncCleanRejoins()
+		}
+	}
+	// Recompute after a clean rejoin may have removed the state.
+	hasState, err = storage.HasExistingState(dir, nodeID, n.cfg.Storage.Backend)
+	if err != nil {
+		return err
+	}
+
+	effectiveRecovery, clusterGen, err := n.applyGenerationFencingState(ctx, hasState)
 	if err != nil {
 		return err
 	}
@@ -227,17 +316,11 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		if _, err := storage.ClearRaftState(dir, nodeID); err != nil {
 			return fmt.Errorf("clear raft state: %w", err)
 		}
+		if err := keyring.DeleteCache(n.cachePath()); err != nil {
+			return err
+		}
+		n.preloadedKeyring = nil
 		n.logger.Warn("cleared stale raft state", map[string]any{"dir": dir, "recovery": true})
-	}
-
-	if n.opts.Sealer == nil {
-		sealer, err := storage.LoadOrDeriveAESGCMKeeper(n.cfg.Storage)
-		if err != nil {
-			return fmt.Errorf("init at-rest sealer: %w", err)
-		}
-		if sealer != nil {
-			n.opts.Sealer = sealer
-		}
 	}
 
 	if err := n.setupTLS(ctx); err != nil {
@@ -278,14 +361,14 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		EchoMaxConcurrent:       n.cfg.Transport.EchoMaxConcurrent,
 		EchoPeekTimeout:         n.cfg.Transport.EchoPeekTimeout,
 	}
-	tr, closer, advertise, err := transport.NewStreamTransport(transportOpts)
+	tr, closer, actualAdvertise, err := transport.NewStreamTransport(transportOpts)
 	if err != nil {
 		_ = backend.Close()
 		return err
 	}
 	n.transport = tr
 	n.transportCloser = closer
-	n.advertise = advertise
+	n.advertise = actualAdvertise
 
 	raftConfig := hraft.DefaultConfig()
 	raftConfig.LocalID = hraft.ServerID(nodeID)
@@ -302,30 +385,30 @@ func (n *Node) Start(ctx context.Context) (err error) {
 	configuration := hraft.Configuration{Servers: []hraft.Server{{
 		Suffrage: hraft.Voter,
 		ID:       hraft.ServerID(nodeID),
-		Address:  hraft.ServerAddress(advertise),
+		Address:  hraft.ServerAddress(actualAdvertise),
 	}}}
 
-	hasState, stateErr := hraft.HasExistingState(backend.LogStore(), backend.StableStore(), backend.SnapshotStore())
-	if stateErr != nil {
-		_ = closer.Close()
-		_ = backend.Close()
-		return fmt.Errorf("check existing raft state: %w", stateErr)
+	recoverAuthorized := n.cfg.SingleNodeRecovery && n.shouldBootstrap && !n.cfg.RecoveryMode && hasState && n.recoveryAuthorized(ctx)
+	doBootstrap := n.shouldBootstrap && !hasState && !effectiveRecovery && !n.cfg.RecoveryMode && !n.cleanRejoined
+	if doBootstrap && n.keyringStore != nil && !n.bootstrapAuthorized {
+		// A fresh replacement PVC lacks the local bootstrap intent and must
+		// never create a competing cluster.
+		doBootstrap = false
 	}
-	if n.cfg.SingleNodeRecovery && n.shouldBootstrap && !n.cfg.RecoveryMode && hasState {
-		if n.recoveryAuthorized(ctx) {
-			if err := hraft.RecoverCluster(raftConfig, n.fsm, backend.LogStore(), backend.StableStore(), backend.SnapshotStore(), n.transport, configuration); err != nil {
-				_ = closer.Close()
-				_ = backend.Close()
-				return fmt.Errorf("recover cluster: %w", err)
-			}
-			n.logger.Warn("recovered single-node cluster", map[string]any{"node_id": nodeID})
+	if recoverAuthorized {
+		if err := hraft.RecoverCluster(raftConfig, n.fsm, backend.LogStore(), backend.StableStore(), backend.SnapshotStore(), n.transport, configuration); err != nil {
+			_ = closer.Close()
+			_ = backend.Close()
+			return fmt.Errorf("recover cluster: %w", err)
 		}
-	} else if n.shouldBootstrap {
+		n.logger.Warn("recovered single-node cluster", map[string]any{"node_id": nodeID})
+	} else if doBootstrap {
 		if err := hraft.BootstrapCluster(raftConfig, backend.LogStore(), backend.StableStore(), backend.SnapshotStore(), n.transport, configuration); err != nil && !errors.Is(err, hraft.ErrCantBootstrap) {
 			_ = closer.Close()
 			_ = backend.Close()
 			return fmt.Errorf("bootstrap cluster: %w", err)
 		}
+		n.markBootstrapReady(ctx)
 	}
 
 	r, err := hraft.NewRaft(raftConfig, n.fsm, backend.LogStore(), backend.StableStore(), backend.SnapshotStore(), n.transport)
@@ -336,7 +419,13 @@ func (n *Node) Start(ctx context.Context) (err error) {
 	}
 	n.raft = r
 
-	n.autopilot = autopilot.New(n.cfg.Autopilot, r, nodeID, r.LeaderCh(), n.logger, n.metrics)
+	autopilotCfg := n.cfg.Autopilot
+	if n.desired != nil {
+		// Live desired membership is the only authority in StatefulSet
+		// deployments; autopilot keeps health/metrics only.
+		autopilotCfg.CleanupDeadServers = false
+	}
+	n.autopilot = autopilot.New(autopilotCfg, r, nodeID, r.LeaderCh(), n.logger, n.metrics)
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
@@ -344,7 +433,7 @@ func (n *Node) Start(ctx context.Context) (err error) {
 	}()
 
 	if n.keyringManager != nil && n.cfg.TLS.KeyringRotationEnabled {
-		n.rotator = keyring.NewPhasedRotator(keyring.RotatorConfig{
+		rotatorCfg := keyring.RotatorConfig{
 			PKIMode:        n.cfg.TLS.PKIMode,
 			CommonName:     n.commonName(),
 			Organization:   n.cfg.TLS.Organization,
@@ -359,7 +448,18 @@ func (n *Node) Start(ctx context.Context) (err error) {
 			Logger:         n.logger,
 			Metrics:        n.metrics,
 			Seed:           n.seedKeyring,
-		})
+			Gate:           n,
+			TransitionMu:   &n.clusterTransitionMu,
+			SnapshotNow:    n.snapshotNow,
+		}
+		if n.keyringStore != nil {
+			rotatorCfg.BeforeActivate = n.publishRecoveryKeyring
+			rotatorCfg.AfterPrune = n.publishRecoveryKeyring
+		} else if publisher, ok := n.opts.BootstrapProvider.(keyring.RotationPublisher); ok {
+			rotatorCfg.BeforeActivate = publisher.BeforeActivate
+			rotatorCfg.AfterPrune = publisher.AfterPrune
+		}
+		n.rotator = keyring.NewPhasedRotator(rotatorCfg)
 		n.wg.Add(1)
 		go func() {
 			defer n.wg.Done()
@@ -382,8 +482,60 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		defer n.wg.Done()
 		n.startFollowerEchoLoop(n.ctx)
 	}()
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		n.startKeyringRetryLoop(n.ctx)
+	}()
 
 	return nil
+}
+
+func (n *Node) startKeyringRetryLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
+				extended.SetReadiness(n.IsCleanState())
+			}
+			if n.keyringManager == nil || n.fsm == nil {
+				continue
+			}
+			if n.keyringManager.InstallError() == "" {
+				continue
+			}
+			kr := n.fsm.Keyring()
+			if kr == nil {
+				continue
+			}
+			if err := n.onKeyring(kr); err != nil {
+				n.logger.Warn("retrying keyring installation failed", map[string]any{"error": err.Error()})
+			}
+		}
+	}
+}
+
+func (n *Node) publishRecoveryKeyring(ctx context.Context, kr *keyring.TLSKeyring) error {
+	if n.keyringStore == nil || kr == nil {
+		return nil
+	}
+	identity := pki.ClusterIdentity{
+		ClusterID:      n.clusterID,
+		BootstrapState: bootstrapStateReady,
+		Generation:     n.generation,
+	}
+	return n.keyringStore.PublishKeyring(ctx, kr, identity)
+}
+
+func (n *Node) snapshotNow() error {
+	if n.raft == nil {
+		return nil
+	}
+	return n.raft.Snapshot().Error()
 }
 
 func (n *Node) buildInnerFSM() (hraft.FSM, fsm.KVStore) {
@@ -402,75 +554,14 @@ func (n *Node) setupTLS(ctx context.Context) error {
 	if !n.cfg.TLS.Enabled {
 		return nil
 	}
-	tlsDir := n.cfg.TLS.Dir
-	if tlsDir == "" {
-		tlsDir = filepath.Join(n.cfg.Dir, "tls")
-	}
-	provider := n.opts.BootstrapProvider
+	tlsDir := n.tlsDirPath()
 	manual := n.cfg.TLS.CACertPath != "" || n.cfg.TLS.CertPath != "" || n.cfg.TLS.KeyPath != ""
-	if manual {
-		provider = pki.NewFileBootstrapProvider(n.cfg.TLS.CACertPath, n.cfg.TLS.CertPath, n.cfg.TLS.KeyPath)
-	} else if provider == nil {
-		provider = pki.NewLocalBootstrapProvider(tlsDir, "raft-ca", n.cfg.TLS.Organization, n.cfg.TLS.CAValidity)
-	}
-	mat, err := provider.EnsureBootstrapMaterial(ctx)
-	if err != nil {
-		return fmt.Errorf("ensure bootstrap material: %w", err)
-	}
-	n.bootstrap = mat
 
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(mat.CACertPEM) {
-		return fmt.Errorf("bootstrap CA PEM contains no certificate")
-	}
-	caCert, err := pki.ParsePEMCert(mat.CACertPEM)
-	if err != nil {
-		return fmt.Errorf("parse bootstrap CA: %w", err)
-	}
-
-	if manual {
-		watcher, err := transport.NewFileWatcher(n.cfg.TLS.CertPath, n.cfg.TLS.KeyPath, n.cfg.TLS.CACertPath, n.cfg.TLS.ReloadPollInterval, pki.DefaultSafetyMargin, n.cfg.TLS.ClientAuth, n.logger)
-		if err != nil {
-			return fmt.Errorf("start file watcher: %w", err)
-		}
-		n.fileWatcher = watcher
-		n.tlsProvider = watcher.Provider()
-		watcherCtx, watcherCancel := context.WithCancel(n.ctx)
-		n.fileWatcherCancel = watcherCancel
-		n.wg.Add(1)
-		go func() {
-			defer n.wg.Done()
-			watcher.Start(watcherCtx)
-		}()
-	} else {
-		var leaf tls.Certificate
-		if len(mat.LeafCertPEM) > 0 && len(mat.LeafKeyPEM) > 0 {
-			leaf, err = tls.X509KeyPair(mat.LeafCertPEM, mat.LeafKeyPEM)
-			if err != nil {
-				return fmt.Errorf("parse bootstrap leaf: %w", err)
-			}
-		} else {
-			if len(mat.CAKeyPEM) == 0 {
-				return fmt.Errorf("bootstrap material has neither a leaf nor a CA private key")
-			}
-			ca, err := pki.NewMintingCAFromPEM(mat.CACertPEM, mat.CAKeyPEM, n.cfg.TLS.Validity)
-			if err != nil {
-				return fmt.Errorf("load bootstrap CA: %w", err)
-			}
-			certPEM, keyPEM, err := pki.IssueOrReuseNodeCert(tlsDir, ca, n.commonName(), n.cfg.TLS.Organization, n.dnsNames(), n.ipAddrs(), n.cfg.TLS.Validity, n.cfg.TLS.SafetyMargin)
-			if err != nil {
-				return err
-			}
-			leaf, err = tls.X509KeyPair(certPEM, keyPEM)
-			if err != nil {
-				return fmt.Errorf("parse node leaf: %w", err)
-			}
-		}
-		n.tlsProvider = transport.NewDynamicTLSProvider(leaf, pool, pool, n.cfg.TLS.ClientAuth)
-	}
-
-	manager, err := keyring.NewManager(keyring.ManagerConfig{
+	managerConfig := keyring.ManagerConfig{
 		Dir:              tlsDir,
+		CachePath:        n.cachePath(),
+		ClusterID:        n.clusterID,
+		Generation:       n.generation,
 		PKIMode:          n.cfg.TLS.PKIMode,
 		NodeCommonName:   n.commonName(),
 		Organization:     n.cfg.TLS.Organization,
@@ -479,17 +570,134 @@ func (n *Node) setupTLS(ctx context.Context) error {
 		LeafValidity:     n.cfg.TLS.Validity,
 		SafetyMargin:     n.cfg.TLS.SafetyMargin,
 		Sealer:           n.opts.Sealer,
-		TLSProvider:      n.tlsProvider,
-		BootstrapCACert:  caCert,
 		DisconnectOnSwap: n.closeIdleConnections,
 		Logger:           n.logger,
 		Metrics:          n.metrics,
-	})
+	}
+	if n.opts.OnKeyringInstalled != nil {
+		managerConfig.Notification = n.opts.OnKeyringInstalled
+	}
+
+	if manual {
+		if _, err := pki.NewFileBootstrapProvider(n.cfg.TLS.CACertPath, n.cfg.TLS.CertPath, n.cfg.TLS.KeyPath).EnsureBootstrapMaterial(ctx); err != nil {
+			return fmt.Errorf("ensure bootstrap material: %w", err)
+		}
+		watcher, err := transport.NewFileWatcher(n.cfg.TLS.CertPath, n.cfg.TLS.KeyPath, n.cfg.TLS.CACertPath, n.cfg.TLS.ReloadPollInterval, pki.DefaultSafetyMargin, n.cfg.TLS.ClientAuth, n.logger)
+		if err != nil {
+			return fmt.Errorf("start file watcher: %w", err)
+		}
+		n.fileWatcher = watcher
+		n.tlsProvider = watcher.Provider()
+		managerConfig.TLSProvider = n.tlsProvider
+		manager, err := keyring.NewManager(managerConfig)
+		if err != nil {
+			n.stopFileWatcher()
+			return err
+		}
+		n.keyringManager = manager
+		watcherCtx, watcherCancel := context.WithCancel(n.ctx)
+		n.fileWatcherCancel = watcherCancel
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			watcher.Start(watcherCtx)
+		}()
+		return nil
+	}
+
+	if n.preloadedKeyring != nil {
+		n.tlsProvider = transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, n.cfg.TLS.ClientAuth)
+		managerConfig.TLSProvider = n.tlsProvider
+		manager, err := keyring.NewManager(managerConfig)
+		if err != nil {
+			return err
+		}
+		result, err := manager.InstallTLSKeyring(n.preloadedKeyring, keyring.InstallOptions{Source: n.preloadSource})
+		if err != nil {
+			return fmt.Errorf("install recovery keyring: %w", err)
+		}
+		if result.Installed {
+			n.keyringReady.Store(true)
+		}
+		n.keyringManager = manager
+		return nil
+	}
+
+	provider := n.opts.BootstrapProvider
+	if provider == nil {
+		provider = pki.NewLocalBootstrapProvider(tlsDir, "raft-ca", n.cfg.TLS.Organization, n.cfg.TLS.CAValidity)
+	}
+	mat, err := provider.EnsureBootstrapMaterial(ctx)
+	if err != nil {
+		return fmt.Errorf("ensure bootstrap material: %w", err)
+	}
+	n.bootstrap = mat
+	if mat.ClusterID != "" {
+		if n.clusterID == "" {
+			n.clusterID = mat.ClusterID
+		}
+	} else {
+		// Non-Kubernetes deployments have no Secret. Derive a deterministic
+		// cluster identity from the shared pre-Raft bootstrap certificate so
+		// every node computes the same canonical keyring digest.
+		sum := sha256.Sum256(mat.CACertPEM)
+		n.clusterID = hex.EncodeToString(sum[:16])
+	}
+	if err := n.writeLocalClusterID(n.clusterID); err != nil {
+		return err
+	}
+	managerConfig.ClusterID = n.clusterID
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(mat.CACertPEM) {
+		return fmt.Errorf("bootstrap CA PEM contains no certificate")
+	}
+
+	var leaf tls.Certificate
+	if len(mat.LeafCertPEM) > 0 && len(mat.LeafKeyPEM) > 0 {
+		leaf, err = tls.X509KeyPair(mat.LeafCertPEM, mat.LeafKeyPEM)
+		if err != nil {
+			return fmt.Errorf("parse bootstrap leaf: %w", err)
+		}
+	} else {
+		if len(mat.CAKeyPEM) == 0 {
+			return fmt.Errorf("bootstrap material has neither a leaf nor a CA private key")
+		}
+		ca, caErr := pki.NewMintingCAFromPEM(mat.CACertPEM, mat.CAKeyPEM, n.cfg.TLS.Validity)
+		if caErr != nil {
+			return fmt.Errorf("load bootstrap CA: %w", caErr)
+		}
+		certPEM, keyPEM, issueErr := pki.IssueOrReuseNodeCert(tlsDir, ca, n.commonName(), n.cfg.TLS.Organization, n.dnsNames(), n.ipAddrs(), n.cfg.TLS.Validity, n.cfg.TLS.SafetyMargin)
+		if issueErr != nil {
+			return issueErr
+		}
+		leaf, err = tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return fmt.Errorf("parse node leaf: %w", err)
+		}
+	}
+	n.tlsProvider = transport.NewDynamicTLSProvider(leaf, pool, pool, n.cfg.TLS.ClientAuth)
+	managerConfig.TLSProvider = n.tlsProvider
+	manager, err := keyring.NewManager(managerConfig)
 	if err != nil {
 		n.stopFileWatcher()
 		return err
 	}
 	n.keyringManager = manager
+	if !n.cfg.TLS.KeyringRotationEnabled {
+		kr, seedErr := n.seedKeyring(ctx)
+		if seedErr != nil {
+			return fmt.Errorf("seed static keyring: %w", seedErr)
+		}
+		if kr != nil {
+			result, installErr := manager.InstallTLSKeyring(kr, keyring.InstallOptions{Source: "bootstrap"})
+			if installErr != nil {
+				return fmt.Errorf("install static keyring: %w", installErr)
+			}
+			if result.Installed {
+				n.keyringReady.Store(true)
+			}
+		}
+	}
 	return nil
 }
 
@@ -510,7 +718,8 @@ func (n *Node) onKeyring(kr *keyring.TLSKeyring) error {
 	if n.keyringManager == nil {
 		return nil
 	}
-	if err := n.keyringManager.SetTLSKeyring(kr); err != nil {
+	if _, err := n.keyringManager.InstallTLSKeyring(kr, keyring.InstallOptions{Source: "fsm"}); err != nil {
+		n.keyringReady.Store(false)
 		return err
 	}
 	n.keyringReady.Store(true)
@@ -521,64 +730,6 @@ func (n *Node) onEcho(u autopilot.EchoUpdate) {
 	if n.autopilot != nil {
 		n.autopilot.RecordEcho(u)
 	}
-}
-
-func (n *Node) applyGenerationFencing(ctx context.Context) (bool, uint64, error) {
-	if n.opts.GenerationFencer == nil {
-		return false, 0, nil
-	}
-	clusterGen, _ := n.opts.GenerationFencer.ReadClusterGeneration(ctx)
-	localGen, _ := n.readLocalGeneration()
-	if n.shouldBootstrap && (n.cfg.RecoveryMode || n.cfg.SingleNodeRecovery) {
-		next, err := n.opts.GenerationFencer.BumpClusterGeneration(ctx)
-		if err != nil {
-			return false, 0, fmt.Errorf("bump cluster generation: %w", err)
-		}
-		clusterGen = next
-		localGen = next
-	}
-	effectiveRecovery := !n.shouldBootstrap && clusterGen > localGen
-	if effectiveRecovery {
-		n.logger.Warn("cluster generation advanced; wiping stale local state", map[string]any{
-			"cluster_generation": clusterGen,
-			"local_generation":   localGen,
-		})
-	}
-	return effectiveRecovery, clusterGen, nil
-}
-
-func (n *Node) readLocalGeneration() (uint64, bool) {
-	raw, err := os.ReadFile(filepath.Join(n.cfg.Dir, "generation"))
-	if err != nil {
-		return 0, false
-	}
-	var gen uint64
-	if _, err := fmt.Sscanf(string(raw), "%d", &gen); err != nil {
-		return 0, false
-	}
-	return gen, true
-}
-
-func (n *Node) writeLocalGeneration(gen uint64) error {
-	if gen == 0 {
-		return nil
-	}
-	path := filepath.Join(n.cfg.Dir, "generation")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf("%d", gen)), 0o600); err != nil {
-		return fmt.Errorf("write local generation: %w", err)
-	}
-	return nil
-}
-
-func (n *Node) recoveryAuthorized(ctx context.Context) bool {
-	if n.opts.ReplicaCountAuthorizer == nil {
-		return true
-	}
-	replicas, ok := n.opts.ReplicaCountAuthorizer.Replicas(ctx)
-	if !ok {
-		return false
-	}
-	return replicas == 1
 }
 
 func (n *Node) commonName() string {
@@ -721,9 +872,10 @@ func (n *Node) IsRemoved() bool {
 	return true
 }
 
-// IsCleanState reports whether the Raft layer is settled.
+// IsCleanState reports whether the node is a converged, ready cluster member.
+// Liveness is deliberately process-only.
 func (n *Node) IsCleanState() bool {
-	if n.raft == nil {
+	if n.raft == nil || n.closed.Load() || n.draining.Load() {
 		return false
 	}
 	stats := n.raft.Stats()
@@ -747,6 +899,17 @@ func (n *Node) IsCleanState() bool {
 		}
 		d, err := time.ParseDuration(lastContact)
 		if err != nil || d > n.cfg.FollowerLastContactMax {
+			return false
+		}
+	}
+	if !n.IsStarted() || n.IsRemoved() {
+		return false
+	}
+	if n.cfg.TLS.Enabled && n.fileWatcher == nil && n.keyringManager != nil {
+		if !n.keyringReady.Load() {
+			return false
+		}
+		if n.keyringManager.CurrentKeyring() == nil || n.keyringManager.InstallError() != "" {
 			return false
 		}
 	}
@@ -952,6 +1115,9 @@ func (n *Node) ApplyKeyring(ctx context.Context, kr *keyring.TLSKeyring) (uint64
 	if err := future.Error(); err != nil {
 		return 0, mapApplyError(err)
 	}
+	if respErr, ok := future.Response().(error); ok && respErr != nil {
+		return 0, fmt.Errorf("apply keyring: %w", respErr)
+	}
 	return future.Index(), nil
 }
 
@@ -1027,6 +1193,18 @@ func (n *Node) sendEcho() {
 		AppliedIndex: n.AppliedIndex(),
 		Term:         n.currentTerm(),
 		Timestamp:    time.Now(),
+		Incarnation:  n.incarnation,
+	}
+	if n.keyringManager != nil {
+		if kr := n.keyringManager.CurrentKeyring(); kr != nil {
+			echo.InstalledTerm = kr.Term
+			echo.InstalledLogIndex = kr.AppliedIndex
+			echo.InstalledDigest = n.keyringManager.InstalledDigest()
+			if presentation := kr.PresentationKey(); presentation != nil {
+				echo.PresentationKeyID = presentation.ID
+			}
+		}
+		echo.KeyringInstallError = n.keyringManager.InstallError()
 	}
 	_ = json.NewEncoder(w).Encode(echo)
 }

@@ -78,8 +78,8 @@ func TestInternalNodeHelpers(t *testing.T) {
 	if err := n.writeLocalGeneration(0); err != nil {
 		t.Fatal(err)
 	}
-	if n.recoveryAuthorized(context.Background()) != true {
-		t.Fatal("nil authorizer should authorize")
+	if n.recoveryAuthorized(context.Background()) != false {
+		t.Fatal("nil authorizer must fail closed")
 	}
 	n.opts.ReplicaCountAuthorizer = internalAuthorizer{replicas: 1, ok: true}
 	if !n.recoveryAuthorized(context.Background()) {
@@ -143,7 +143,6 @@ func TestInternalSetupTLSAndKeyring(t *testing.T) {
 	if err != nil || seeded == nil {
 		t.Fatalf("seedKeyring = %+v err=%v", seeded, err)
 	}
-	n.ensureKeyring(context.Background())
 	if err := n.onKeyring(seeded); err != nil {
 		t.Fatalf("onKeyring: %v", err)
 	}
@@ -155,7 +154,6 @@ func TestInternalSetupTLSAndKeyring(t *testing.T) {
 	if err := n.onKeyring(term3); err != nil {
 		t.Fatalf("onKeyring term3: %v", err)
 	}
-	n.ensureKeyring(context.Background())
 	n.closeIdleConnections()
 	_ = n.Close()
 }
@@ -168,7 +166,7 @@ func TestInternalGenerationFencing(t *testing.T) {
 	cfg.Storage.Backend = config.StorageBackendInmem
 	cfg.Autopilot.Enabled = false
 	fencer := &internalFencer{}
-	n, err := NewNode(context.Background(), &cfg, NodeOptions{GenerationFencer: fencer})
+	n, err := NewNode(context.Background(), &cfg, NodeOptions{GenerationFencer: fencer, ReplicaCountAuthorizer: internalAuthorizer{replicas: 1, ok: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,7 +658,7 @@ func TestInternalReadGenerationParseError(t *testing.T) {
 	}
 }
 
-func TestInternalEnsureKeyringSeedsAndDrops(t *testing.T) {
+func TestInternalRotatorSeedsKeyring(t *testing.T) {
 	ln := freeListener(t)
 	addr := ln.Addr().String()
 	cfg := config.DefaultConfig()
@@ -699,15 +697,6 @@ func TestInternalEnsureKeyringSeedsAndDrops(t *testing.T) {
 	if err != nil || kr == nil || kr.Term != 1 {
 		t.Fatalf("keyring = %+v err=%v", kr, err)
 	}
-	term3 := kr.Clone()
-	term3.Term = 3
-	if _, err := n.ApplyKeyring(context.Background(), term3); err != nil {
-		t.Fatal(err)
-	}
-	n.ensureKeyring(context.Background())
-	if !n.bootstrapDropped.Load() {
-		t.Fatal("bootstrap trust was not dropped")
-	}
 	bad := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{{ID: "bad", PKIMode: "shared-ca", CertPEM: []byte("bad")}}, ActiveKeyID: "bad", Term: 4}
 	if err := n.onKeyring(bad); err == nil {
 		t.Fatal("expected manager error")
@@ -728,7 +717,7 @@ func TestInternalStartSingleNodeRecovery(t *testing.T) {
 		cfg.SingleNodeRecovery = singleNodeRecovery
 		cfg.Autopilot.Enabled = false
 		cfg.Join.Interval = time.Hour
-		n, err := NewNode(context.Background(), &cfg, NodeOptions{CustomListener: ln, GenerationFencer: fencer})
+		n, err := NewNode(context.Background(), &cfg, NodeOptions{CustomListener: ln, GenerationFencer: fencer, ReplicaCountAuthorizer: internalAuthorizer{replicas: 1, ok: true}})
 		if err != nil {
 			t.Fatal(err)
 		}
