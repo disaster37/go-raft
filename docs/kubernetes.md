@@ -94,9 +94,18 @@ rules:
 Bind the Role to the StatefulSet's ServiceAccount. The Secret holds the CA
 private key, so restrict access to this ServiceAccount only.
 
-## Probes
+## Probes and termination
 
 - `/startup`: 200 once the node is a voter/leader.
 - `/readyz`: 200 when `IsCleanState` is true (settled Leader/Follower, no
-  pending FSM work, follower has recent leader contact).
+  pending FSM work, follower has recent leader contact, keyring installed and
+  not diverged/recovery-blocked, not draining).
 - `/livez`: always 200 while the process is alive.
+
+Call `Node.DrainForShutdown` from the preStop/termination path with a budget
+inside the real `terminationGracePeriodSeconds`, then `Close`. Drain publishes
+readiness false immediately and is terminal until `Close`; a timeout does not
+resume membership or rotation. Do not run signal-time `LeaveCluster`: ordinary
+`Close` is membership-neutral, and a removed ordinal must self-remove without a
+prior leadership transfer. The chart in `dagger-kubernetes` owns the actual
+preStop wiring; this library only exposes the bounded drain API.

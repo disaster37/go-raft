@@ -48,7 +48,7 @@ tls:
   dir: ""
   pki_mode: self-signed # existing clusters may pin shared-ca
   validity: 8760h
-  ca_validity: 262800h
+  ca_validity: 262800h # 30y configured; goca clamps the effective CA to 10y
   safety_margin: 168h
   organization: raft
   ca_cert: ""
