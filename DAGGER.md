@@ -3,25 +3,20 @@
 The `dagger/` module wraps `github.com/disaster37/dagger-library-go` and runs
 the full merge gate inside containers.
 
-## Cached tool layer
+## Base image and caches
 
-`tools()` builds a `golang:1.27-bookworm` container before any source is
-copied. Module downloads, the Go build cache, and installed binaries are
-backed by stable cache volumes:
+All Go steps go through `golang()`, which delegates to the pinned
+`dagger-library-go/golang` module. That library reads `go.mod`, selects the
+matching official Go image automatically (no image is hardcoded here), copies
+the source to `/src`, and mounts its shared cache volumes for `GOMODCACHE`,
+`GOCACHE`, and `GOBIN` (normally `/go/bin`). The caches are managed by the
+library, so they are shared across all Go steps and survive between runs.
 
-| Mount | Cache key |
-|---|---|
-| `/go/pkg/mod` | `go-raft-go-mod` |
-| `/root/.cache/go-build` | `go-raft-go-build` |
-| `/go/bin` | `go-raft-go-bin` |
-
-One `go install` step puts `golangci-lint`, `govulncheck`, `gosec` and
-`gomarkdoc` into `/go/bin`, which is on `PATH` (`GOBIN=/go/bin`).
-`toolsContainer()` adds `--src` at `/src` on top of the installed tools, while
-`srcContainer()` adds the source to the cached Go image for steps that only
-need the Go toolchain (`format-check`, `test-race`, `build`, `coverage`).
-Editing the source therefore never invalidates the tool installs or the module
-cache.
+`installTools()` runs once before the parallel CI group and installs the
+pinned `golangci-lint`, `govulncheck`, `gosec`, and `gomarkdoc` binaries into
+the library `GOBIN` cache. `Lint` and `Vulncheck` call the library methods
+directly; because the binaries are already present in `GOBIN`, the library
+does not query GitHub for a latest release.
 
 ## Timeouts
 
@@ -30,6 +25,7 @@ fails with an error naming the step.
 
 | Step | Limit |
 |---|---|
+| `install-tools` | 10m |
 | `format-check` | 2m |
 | `lint` | 10m |
 | `vulncheck` | 10m |
@@ -47,9 +43,9 @@ packages they exercise. The six fuzz targets still run for 5s each.
 
 ## Parallel CI
 
-`ci` runs `format-check` first (cheap, fail-fast). It then starts `lint`,
-`vulncheck`, `gosec`, `test-race`, `build` and `docs` concurrently in separate
-containers under an `errgroup` with a shared cancelable context: the first
+`ci` runs `format-check` first (cheap, fail-fast), then `install-tools`. It
+then starts `lint`, `vulncheck`, `gosec`, `test-race`, `build` and `docs`
+concurrently under an `errgroup` with a shared cancelable context: the first
 failure cancels the rest. The coverage gate runs after `test-race`, using the
 returned `coverage.out`.
 
@@ -86,7 +82,7 @@ dagger call -m ./dagger --src . release --version v0.1.0 --github-token env:GITH
 
 | Tool | Version |
 |---|---|
-| Go image | `golang:1.27-bookworm` |
+| Go image | auto-detected from `go.mod` by `dagger-library-go/golang` (currently `golang:1.27.4`) |
 | Dagger engine | `v0.21.8` |
 | `golangci-lint` | `v2.14.0` |
 | `govulncheck` | `v1.9.0` |
@@ -108,9 +104,9 @@ dagger call -m ./dagger --src . release --version v0.1.0 --github-token env:GITH
   `_EXPERIMENTAL_DAGGER_RUNNER_HOST`, `DAGGER_CLOUD_URL`, and
   `DAGGER_CLOUD_TOKEN` to use the local Docker engine.
 - **GitHub API TLS timeout during `vulncheck`/`lint`**: the upstream
-  `golang` module queries GitHub for the latest release when the tool is not
-  already on `PATH`. The cached tool layer installs `govulncheck` and
-  `golangci-lint` into `/go/bin`, which is on `PATH`, so the lookup is
+  `golang` module queries GitHub for the latest release only when the tool is
+  missing from `PATH`. `install-tools` puts pinned `govulncheck` and
+  `golangci-lint` into the library `GOBIN` cache (`/go/bin`), so the lookup is
   skipped. If the network is still unavailable, run the local fallback below.
 - **Gosec G101 on Secret key names**: `k8s/secret_bootstrap.go` annotates the
   key-name constants with `//nolint:gosec`; standalone gosec does not read

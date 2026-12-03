@@ -1,6 +1,6 @@
 module github.com/disaster37/go-raft
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/disaster37/goca v1.0.7

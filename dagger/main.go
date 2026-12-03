@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	golangImage         = "golang:1.27-bookworm"
 	golangciLintVersion = "v2.14.0"
 	govulncheckVersion  = "v1.9.0"
 	gosecVersion        = "v2.30.0"
@@ -21,6 +20,7 @@ const (
 )
 
 const (
+	installTimeout   = 10 * time.Minute
 	formatTimeout    = 2 * time.Minute
 	lintTimeout      = 10 * time.Minute
 	vulncheckTimeout = 10 * time.Minute
@@ -47,37 +47,25 @@ func New(
 	return &GoRaft{Src: src}
 }
 
-// cached builds the Go image with persistent module, build and binary caches.
-func (m *GoRaft) cached() *dagger.Container {
-	return dag.Container().
-		From(golangImage).
-		WithMountedCache("/go/pkg/mod", dag.CacheVolume("go-raft-go-mod")).
-		WithMountedCache("/root/.cache/go-build", dag.CacheVolume("go-raft-go-build")).
-		WithMountedCache("/go/bin", dag.CacheVolume("go-raft-go-bin")).
-		WithEnvVariable("GOBIN", "/go/bin").
-		WithEnvVariable("PATH", "/usr/local/go/bin:/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+// golang returns the pinned dagger-library-go Golang module. The library reads
+// go.mod, selects the matching golang image, and mounts its shared
+// GOMODCACHE/GOCACHE/GOBIN cache volumes before copying the source to /src.
+func (m *GoRaft) golang() *dagger.Golang {
+	return dag.Golang(m.Src)
 }
 
-// tools builds the shared toolchain layer. It must stay independent of the
-// source tree so source edits never invalidate the tool installs.
-func (m *GoRaft) tools() *dagger.Container {
+// installTools installs the pinned external tools into the library GOBIN cache.
+func (m *GoRaft) installTools(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, installTimeout)
+	defer cancel()
 	install := strings.Join([]string{
 		fmt.Sprintf("go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@%s", golangciLintVersion),
 		fmt.Sprintf("go install golang.org/x/vuln/cmd/govulncheck@%s", govulncheckVersion),
 		fmt.Sprintf("go install github.com/securego/gosec/v2/cmd/gosec@%s", gosecVersion),
 		fmt.Sprintf("go install github.com/princjef/gomarkdoc/cmd/gomarkdoc@%s", gomarkdocVersion),
 	}, " && ")
-	return m.cached().WithExec([]string{"sh", "-c", install})
-}
-
-// srcContainer adds the source tree to the cached Go toolchain.
-func (m *GoRaft) srcContainer() *dagger.Container {
-	return m.cached().WithDirectory("/src", m.Src).WithWorkdir("/src")
-}
-
-// toolsContainer adds the source tree to the cached external tools.
-func (m *GoRaft) toolsContainer() *dagger.Container {
-	return m.tools().WithDirectory("/src", m.Src).WithWorkdir("/src")
+	_, err := m.golang().Container().WithExec([]string{"sh", "-c", install}).Sync(ctx)
+	return stepError(ctx, "install-tools", installTimeout, err)
 }
 
 // stepError names the step that failed and calls out timeouts explicitly.
@@ -95,26 +83,26 @@ func stepError(ctx context.Context, step string, timeout time.Duration, err erro
 func (m *GoRaft) FormatCheck(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, formatTimeout)
 	defer cancel()
-	_, err := m.srcContainer().WithExec([]string{"sh", "-c", `test -z "$(gofmt -s -l .)"`}).Sync(ctx)
+	_, err := m.golang().Container().WithExec([]string{"sh", "-c", `test -z "$(gofmt -s -l .)"`}).Sync(ctx)
 	return stepError(ctx, "format-check", formatTimeout, err)
 }
 
-// Lint runs golangci-lint.
+// Lint runs golangci-lint through the library.
 func (m *GoRaft) Lint(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, lintTimeout)
 	defer cancel()
-	out, err := m.toolsContainer().WithExec([]string{"golangci-lint", "run", "--timeout", "5m"}).Stdout(ctx)
+	out, err := m.golang().Lint(ctx)
 	if err != nil {
 		return "", stepError(ctx, "lint", lintTimeout, err)
 	}
 	return out, nil
 }
 
-// Vulncheck runs govulncheck.
+// Vulncheck runs govulncheck through the library.
 func (m *GoRaft) Vulncheck(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, vulncheckTimeout)
 	defer cancel()
-	out, err := m.toolsContainer().WithExec([]string{"govulncheck", "./..."}).Stdout(ctx)
+	out, err := m.golang().Vulncheck(ctx)
 	if err != nil {
 		return "", stepError(ctx, "vulncheck", vulncheckTimeout, err)
 	}
@@ -127,7 +115,7 @@ func (m *GoRaft) Vulncheck(ctx context.Context) (string, error) {
 func (m *GoRaft) Gosec(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, gosecTimeout)
 	defer cancel()
-	out, err := m.toolsContainer().WithExec([]string{"gosec", "-exclude-generated", "-exclude=G101", "-quiet", "./..."}).Stdout(ctx)
+	out, err := m.golang().Container().WithExec([]string{"gosec", "-exclude-generated", "-exclude=G101", "-quiet", "./..."}).Stdout(ctx)
 	if err != nil {
 		return "", stepError(ctx, "gosec", gosecTimeout, err)
 	}
@@ -136,7 +124,7 @@ func (m *GoRaft) Gosec(ctx context.Context) (string, error) {
 
 // Test runs the unit tests.
 func (m *GoRaft) Test(ctx context.Context) (*dagger.File, error) {
-	return dag.Golang(m.Src).Test(), nil
+	return m.golang().Test(), nil
 }
 
 // TestRace runs go vet, the race-enabled test suite and the fuzz smoke tests.
@@ -144,7 +132,7 @@ func (m *GoRaft) TestRace(ctx context.Context) (*dagger.File, error) {
 	ctx, cancel := context.WithTimeout(ctx, testRaceTimeout)
 	defer cancel()
 
-	ctr := m.srcContainer().
+	ctr := m.golang().Container().
 		WithExec([]string{"go", "vet", "./..."}).
 		WithExec([]string{"go", "test", "-race", "-timeout=30m", "-covermode=atomic", "-coverprofile=coverage.out", "-coverpkg=./...", "./..."})
 	ctr, err := ctr.Sync(ctx)
@@ -186,7 +174,7 @@ func (m *GoRaft) checkCoverageFile(ctx context.Context, coverage *dagger.File, m
 	// computed from the same deduplicated set.
 	script := `grep -v '/examples/' coverage.out | grep -v '/test/' > coverage.filtered.out
 awk 'NR>1 { loc=$1; stmts=$2; count=$3+0; if (!(loc in best) || count > best[loc]) { best[loc]=count; stmtsByLoc[loc]=stmts } } END { for (loc in best) { split(loc,a,":"); file=a[1]; n=split(file,parts,"/"); pkg=parts[n-1]; stmts=stmtsByLoc[loc]; total[pkg]+=stmts; totalAll+=stmts; if (best[loc] > 0) { covered[pkg]+=stmts; coveredAll+=stmts } } printf "total:\t(statements)\t%.1f%%\n", 100*coveredAll/totalAll; for (pkg in total) printf "pkg %s %.1f\n", pkg, 100*covered[pkg]/total[pkg] }' coverage.filtered.out`
-	out, err := m.srcContainer().WithFile("coverage.out", coverage).WithExec([]string{"sh", "-c", script}).Stdout(ctx)
+	out, err := m.golang().Container().WithFile("coverage.out", coverage).WithExec([]string{"sh", "-c", script}).Stdout(ctx)
 	if err != nil {
 		return "", stepError(ctx, "coverage", coverageTimeout, err)
 	}
@@ -229,7 +217,7 @@ awk 'NR>1 { loc=$1; stmts=$2; count=$3+0; if (!(loc in best) || count > best[loc
 func (m *GoRaft) Build(ctx context.Context, static bool) (*dagger.Directory, error) {
 	ctx, cancel := context.WithTimeout(ctx, buildTimeout)
 	defer cancel()
-	ctr := m.srcContainer()
+	ctr := m.golang().Container()
 	if static {
 		ctr = ctr.WithEnvVariable("CGO_ENABLED", "0")
 	} else {
@@ -250,7 +238,7 @@ func (m *GoRaft) Docs(ctx context.Context, check bool) (*dagger.File, error) {
 	if check {
 		cmd += " --check"
 	}
-	ctr, err := m.toolsContainer().WithExec([]string{"sh", "-c", cmd}).Sync(ctx)
+	ctr, err := m.golang().Container().WithExec([]string{"sh", "-c", cmd}).Sync(ctx)
 	if err != nil {
 		return nil, stepError(ctx, "docs", docsTimeout, err)
 	}
@@ -260,6 +248,9 @@ func (m *GoRaft) Docs(ctx context.Context, check bool) (*dagger.File, error) {
 // Ci runs the full CI pipeline.
 func (m *GoRaft) Ci(ctx context.Context, static bool) (*dagger.Directory, error) {
 	if err := m.FormatCheck(ctx); err != nil {
+		return nil, err
+	}
+	if err := m.installTools(ctx); err != nil {
 		return nil, err
 	}
 
@@ -308,5 +299,5 @@ func (m *GoRaft) Release(ctx context.Context, version string, githubToken *dagge
 	if err != nil {
 		return "", err
 	}
-	return m.srcContainer().WithSecretVariable("GITHUB_TOKEN", githubToken).WithDirectory("bin", bin).WithExec([]string{"sh", "-c", fmt.Sprintf("gh release create %s --generate-notes bin/examples/*", version)}).Stdout(ctx)
+	return m.golang().Container().WithSecretVariable("GITHUB_TOKEN", githubToken).WithDirectory("bin", bin).WithExec([]string{"sh", "-c", fmt.Sprintf("gh release create %s --generate-notes bin/examples/*", version)}).Stdout(ctx)
 }
