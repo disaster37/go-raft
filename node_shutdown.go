@@ -333,7 +333,8 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		// acknowledgement.
 		return true, nil
 	}
-	if n.autopilot == nil {
+	ap := n.autopilotPtr.Load()
+	if ap == nil {
 		blockers += remote
 		return false, nil
 	}
@@ -342,7 +343,7 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		if id == n.nodeID {
 			continue
 		}
-		echo, ok := n.autopilot.InstalledState(id)
+		echo, ok := ap.InstalledState(id)
 		if !ok {
 			blockers++
 			continue

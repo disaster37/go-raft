@@ -60,10 +60,19 @@ type fakeKeyringStore struct {
 
 	claimMaterial *pki.BootstrapMaterial
 	onPublish     func(*keyring.TLSKeyring, pki.ClusterIdentity) error
+	pkiMode       config.PKIMode
+	claimCalls    int
 }
 
 func newFakeKeyringStore(clusterID string) *fakeKeyringStore {
-	return &fakeKeyringStore{clusterID: clusterID, generation: 1}
+	return newFakeKeyringStoreMode(clusterID, config.PKIModeSharedCA)
+}
+
+func newFakeKeyringStoreMode(clusterID string, mode config.PKIMode) *fakeKeyringStore {
+	if mode == "" {
+		mode = config.PKIModeSharedCA
+	}
+	return &fakeKeyringStore{clusterID: clusterID, generation: 1, pkiMode: mode}
 }
 
 func (s *fakeKeyringStore) identityLocked() pki.ClusterIdentity {
@@ -125,12 +134,13 @@ func (s *fakeKeyringStore) LoadKeyring(context.Context) (*keyring.TLSKeyring, pk
 func (s *fakeKeyringStore) ClaimBootstrap(_ context.Context, intent *pki.BootstrapIntent) (*pki.BootstrapMaterial, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.claimCalls++
 	if s.clusterID != "" && s.clusterID != intent.ClusterID {
 		return nil, fmt.Errorf("bootstrap claim cluster mismatch: %q != %q", intent.ClusterID, s.clusterID)
 	}
 	if s.kr == nil {
 		key, err := keyring.GenerateTLSKeyWithGoca(
-			config.PKIModeSharedCA, "raft-ca", "test-org",
+			s.pkiMode, "raft-ca", "test-org",
 			[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour, nil, time.Now(),
 		)
 		if err != nil {
@@ -253,6 +263,18 @@ func (s *fakeKeyringStore) current() *keyring.TLSKeyring {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.kr.Clone()
+}
+
+func (s *fakeKeyringStore) clusterIdentity() pki.ClusterIdentity {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.identityLocked()
+}
+
+func (s *fakeKeyringStore) claims() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claimCalls
 }
 
 // denyGate is a nonblocking transition gate. It never holds the cluster

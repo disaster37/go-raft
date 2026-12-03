@@ -94,7 +94,7 @@ type Node struct {
 	fileWatcher       *transport.FileWatcher
 	fileWatcherCancel context.CancelFunc
 	keyringManager    *keyring.Manager
-	autopilot         *autopilot.Autopilot
+	autopilotPtr      atomic.Pointer[autopilot.Autopilot]
 	rotator           *keyring.PhasedRotator
 	bootstrap         *pki.BootstrapMaterial
 
@@ -445,11 +445,12 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		// deployments; autopilot keeps health/metrics only.
 		autopilotCfg.CleanupDeadServers = false
 	}
-	n.autopilot = autopilot.New(autopilotCfg, r, nodeID, r.LeaderCh(), n.logger, n.metrics)
+	ap := autopilot.New(autopilotCfg, r, nodeID, r.LeaderCh(), n.logger, n.metrics)
+	n.autopilotPtr.Store(ap)
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
-		n.autopilot.Start(n.ctx)
+		ap.Start(n.ctx)
 	}()
 
 	if n.keyringManager != nil && n.cfg.TLS.KeyringRotationEnabled {
@@ -832,8 +833,8 @@ func (n *Node) onKeyring(kr *keyring.TLSKeyring) error {
 }
 
 func (n *Node) onEcho(u autopilot.EchoUpdate) {
-	if n.autopilot != nil {
-		n.autopilot.RecordEcho(u)
+	if ap := n.autopilotPtr.Load(); ap != nil {
+		ap.RecordEcho(u)
 	}
 }
 
@@ -1146,7 +1147,7 @@ func (n *Node) TLSProvider() *transport.DynamicTLSProvider { return n.tlsProvide
 func (n *Node) KeyringManager() *keyring.Manager { return n.keyringManager }
 
 // Autopilot returns the autopilot.
-func (n *Node) Autopilot() *autopilot.Autopilot { return n.autopilot }
+func (n *Node) Autopilot() *autopilot.Autopilot { return n.autopilotPtr.Load() }
 
 // RawRaft returns the underlying HashiCorp Raft instance.
 func (n *Node) RawRaft() *hraft.Raft { return n.raft }
@@ -1184,8 +1185,8 @@ func (n *Node) Shutdown() error { return n.Close() }
 
 // MinFollowerAppliedIndex implements keyring.KeyringApplier.
 func (n *Node) MinFollowerAppliedIndex() uint64 {
-	if n.autopilot != nil {
-		return n.autopilot.MinFollowerAppliedIndex()
+	if ap := n.autopilotPtr.Load(); ap != nil {
+		return ap.MinFollowerAppliedIndex()
 	}
 	return n.AppliedIndex()
 }

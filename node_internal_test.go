@@ -255,7 +255,7 @@ func TestInternalHandleEcho(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: nil}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -513,7 +513,8 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
 	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: ap}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
+	n.autopilotPtr.Store(ap)
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -546,7 +547,8 @@ func TestInternalHandleEchoRejectsOversizedAndTrailingPayloads(t *testing.T) {
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
 	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: ap}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
+	n.autopilotPtr.Store(ap)
 
 	valid, err := json.Marshal(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
 	if err != nil {

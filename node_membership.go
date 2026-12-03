@@ -254,11 +254,12 @@ func (n *Node) ensureRemovalSafe(configuration hraft.Configuration, target hraft
 			healthy++
 			continue
 		}
-		if n.autopilot == nil {
+		ap := n.autopilotPtr.Load()
+		if ap == nil {
 			healthy++
 			continue
 		}
-		state, ok := n.autopilot.GetFollowerState(srv.ID)
+		state, ok := ap.GetFollowerState(srv.ID)
 		if ok && state.Healthy {
 			healthy++
 		}
