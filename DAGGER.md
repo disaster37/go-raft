@@ -12,11 +12,13 @@ the source to `/src`, and mounts its shared cache volumes for `GOMODCACHE`,
 `GOCACHE`, and `GOBIN` (normally `/go/bin`). The caches are managed by the
 library, so they are shared across all Go steps and survive between runs.
 
-`installTools()` runs once before the parallel CI group and installs the
-pinned `golangci-lint`, `govulncheck`, `gosec`, and `gomarkdoc` binaries into
-the library `GOBIN` cache. `Lint` and `Vulncheck` call the library methods
-directly; because the binaries are already present in `GOBIN`, the library
-does not query GitHub for a latest release.
+`installTools()` installs the pinned `golangci-lint`, `govulncheck`, `gosec`,
+and `gomarkdoc` binaries into the library `GOBIN` cache. `ci` calls it once
+before the parallel group. Standalone `lint`, `vulncheck`, `gosec`, and `docs`
+call `ensureTools()`, which cheaply checks all four binaries and invokes
+`installTools()` only when at least one is missing. `Lint` and `Vulncheck`
+then call the library methods directly; because the binaries are present in
+`GOBIN`, the library does not query GitHub for a latest release.
 
 ## Timeouts
 
@@ -25,6 +27,7 @@ fails with an error naming the step.
 
 | Step | Limit |
 |---|---|
+| `check-tools` | 2m |
 | `install-tools` | 10m |
 | `format-check` | 2m |
 | `lint` | 10m |

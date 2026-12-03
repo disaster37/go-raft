@@ -20,6 +20,7 @@ const (
 )
 
 const (
+	toolCheckTimeout = 2 * time.Minute
 	installTimeout   = 10 * time.Minute
 	formatTimeout    = 2 * time.Minute
 	lintTimeout      = 10 * time.Minute
@@ -68,6 +69,26 @@ func (m *GoRaft) installTools(ctx context.Context) error {
 	return stepError(ctx, "install-tools", installTimeout, err)
 }
 
+// ensureTools installs the pinned tools only when any of them is missing from
+// the library GOBIN cache. It keeps standalone commands from triggering the
+// library's GitHub latest-release fallback on a cold cache.
+func (m *GoRaft) ensureTools(ctx context.Context) error {
+	checkCtx, cancel := context.WithTimeout(ctx, toolCheckTimeout)
+	defer cancel()
+	check := "command -v golangci-lint >/dev/null 2>&1 && " +
+		"command -v govulncheck >/dev/null 2>&1 && " +
+		"command -v gosec >/dev/null 2>&1 && " +
+		"command -v gomarkdoc >/dev/null 2>&1"
+	_, err := m.golang().Container().WithExec([]string{"sh", "-c", check}).Sync(checkCtx)
+	if err == nil {
+		return nil
+	}
+	if checkCtx.Err() != nil {
+		return stepError(checkCtx, "check-tools", toolCheckTimeout, err)
+	}
+	return m.installTools(ctx)
+}
+
 // stepError names the step that failed and calls out timeouts explicitly.
 func stepError(ctx context.Context, step string, timeout time.Duration, err error) error {
 	if err == nil {
@@ -89,6 +110,9 @@ func (m *GoRaft) FormatCheck(ctx context.Context) error {
 
 // Lint runs golangci-lint through the library.
 func (m *GoRaft) Lint(ctx context.Context) (string, error) {
+	if err := m.ensureTools(ctx); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, lintTimeout)
 	defer cancel()
 	out, err := m.golang().Lint(ctx)
@@ -100,6 +124,9 @@ func (m *GoRaft) Lint(ctx context.Context) (string, error) {
 
 // Vulncheck runs govulncheck through the library.
 func (m *GoRaft) Vulncheck(ctx context.Context) (string, error) {
+	if err := m.ensureTools(ctx); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, vulncheckTimeout)
 	defer cancel()
 	out, err := m.golang().Vulncheck(ctx)
@@ -113,6 +140,9 @@ func (m *GoRaft) Vulncheck(ctx context.Context) (string, error) {
 // constants carry a //nolint:gosec false-positive annotation that golangci-lint
 // honors but standalone gosec does not.
 func (m *GoRaft) Gosec(ctx context.Context) (string, error) {
+	if err := m.ensureTools(ctx); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, gosecTimeout)
 	defer cancel()
 	out, err := m.golang().Container().WithExec([]string{"gosec", "-exclude-generated", "-exclude=G101", "-quiet", "./..."}).Stdout(ctx)
@@ -232,6 +262,9 @@ func (m *GoRaft) Build(ctx context.Context, static bool) (*dagger.Directory, err
 
 // Docs generates docs/api.md with gomarkdoc.
 func (m *GoRaft) Docs(ctx context.Context, check bool) (*dagger.File, error) {
+	if err := m.ensureTools(ctx); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, docsTimeout)
 	defer cancel()
 	cmd := "gomarkdoc ./... --exclude-dirs ./test/... --output docs/api.md"
