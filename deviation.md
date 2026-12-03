@@ -252,7 +252,7 @@ Task 5 hand-off.
 | D5 | **Resolved** | Per-file atomicity is sufficient per §1. `leaf.pem` is derived and never authoritative; startup selects the newest valid keyring from cache/Secret and rebuilds the leaf from it, so either crash-between-writes orientation self-repairs. No two-file transaction was invented. | `TestManagerPersistsLeafAndCache`, `TestManagerRevalidatesSharedCALeafAgainstSelectedKey`, `TestNodeRestartRevalidatesSharedCALeaf`, `TestManagerStagedPresentationUsesPendingKey` |
 | D6 | **Resolved** | Readiness is published false on drain start, close, and keyring install failure through a wakeable reconciliation loop, and terminal drain metrics cover every outcome. | `TestDrainIsTerminalAndPublishesReadinessAndMetrics`, `TestDrainErrorAndTimeoutMetricsIncludeEmptyMode`, `TestKeyringInstallFailurePublishesReadinessFalse`, `TestExtendedMetricsValuesAndLabels` |
 | R1 | **Resolved** | STAGED is re-read from the exact committed index and published before the gate; settled publication is reconciled on later ticks, bounded, and re-published after leadership changes. A restart between commit and publication converges without a second restart. | `TestPhasedRotatorPublishesStagedBundleBeforeGatePass`, `TestPhasedRotatorPublishesExactCommittedStagedBeforeGate`, `TestPhasedRotatorStagedPublicationFailureRetriesCommittedState`, `TestPhasedRotatorSettledPublicationRetriesAndBlocksRotation`, `TestPhasedRotatorPublicationContextIsBounded`, `TestPhasedRotatorNewLeaderRepublishesSettled`, `TestRestartedNodeBetweenStagedCommitAndPublicationConverges` |
-| R2 | **Accepted (final)** | The bootstrap claim remains fail-closed with no claim expiry. Manual recovery is documented only for claimant crash plus loss of the ordinal-0 PVC/intent; Secret deletion alone is not authorization and there is no automatic cluster replacement. | `TestNodeBootstrapClaimAndReplacementPVC`, `TestClaimBootstrapIsExclusive`, `TestSecretOutageFreshNodeNeverClaims`, documented in `docs/migration-recovery.md` |
+| R2 | **Accepted (final)** | The bootstrap claim remains fail-closed with no claim expiry. Manual recovery is documented only for claimant crash plus loss of the ordinal-0 PVC/intent; Secret deletion alone is not authorization and there is no automatic cluster replacement. | `TestNodeBootstrapClaimAndReplacementPVC`, `TestClaimBootstrapIsExclusive`, `TestTask4SecretOutageFreshNodeNeverClaims`, documented in `docs/migration-recovery.md` |
 | R3 | **Resolved** | Follower echo input is bounded to 64 KiB plus one byte; oversize and trailing payloads are rejected without recording follower state. | `TestInternalHandleEchoRejectsOversizedAndTrailingPayloads`, `TestInternalHandleEchoSuccess` |
 | B1 | **Accepted** | New installs default to `self-signed`; existing installs explicitly keep `shared-ca`, including the adapter's empty-`PKIMode` compatibility path. | `TestDefaultConfig`, `TestDaggerKubernetesAdapterDefaults`, `TestGohookbridgeAdapterDefaults`, `TestDaggerKubernetesAdapterPKIMode` |
 | B2 | **Accepted** | Deterministic bootstrap key IDs are opaque identifiers derived from the bootstrap CA; rotated keys stay random. Documentation now states this explicitly. | `TestKeyringFromBootstrapCA`, `TestKeyringFromBootstrapCAWithSealer`, `TestKeyringFromBootstrapCAEmptyKey` |
@@ -286,5 +286,17 @@ Task 5 hand-off.
 - Canonical Dagger CI must pass on an engine with capacity. If the remote engine
   reports `no engine capacity` and the local Docker fallback cannot run, the
   Dagger gate is **not green** and is reported as infrastructure-blocked.
+- Engine capacity is not the only Dagger blocker, and saying so would be
+  inaccurate. The `ci` function's coverage step
+  (`dagger/main.go` `checkCoverageFile`) enforces a filtered statement total of
+  90% and per-package 95% for `config`, `discovery`, and `keyring`. Measured on
+  this branch with `go test -race -count=1 -covermode=atomic ./...`:
+  total ≈ 83%, `config` 94.0%, `discovery` 91.0%, `keyring` 83.9%. The same
+  shortfall exists at the upstream baseline `9d19540` (`config` 93.4%,
+  `discovery` 91.0%, `keyring` 83.2%), so this slice inherited it rather than
+  causing it, but the gate would still fail today even with engine capacity.
+  Closing it requires a separately scoped coverage work item (new
+  `config`/`discovery`/`keyring` unit coverage); it must not be fixed by
+  lowering the thresholds or skipping the check.
 - No tag, publication, version bump to `v1.1.0`, or release approval is part of
   this slice. Validation precedes those actions.
