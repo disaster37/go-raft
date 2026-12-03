@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -302,5 +304,109 @@ func TestGenerationReadE(t *testing.T) {
 	}
 	if _, err := NewGenerationStore(fake.NewSimpleClientset(), "ns", "ca").ReadClusterGenerationE(context.Background()); !errors.Is(err, storage.ErrGenerationMissing) && !apierrors.IsNotFound(err) {
 		t.Fatalf("missing generation error = %v", err)
+	}
+}
+
+func TestPublishKeyringValidationErrors(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	provider := newStoreProvider(t, client, config.PKIModeSelfSigned)
+	ctx := context.Background()
+	identity := pki.ClusterIdentity{ClusterID: "cluster", Generation: 1}
+	if err := provider.PublishKeyring(ctx, nil, identity); err == nil {
+		t.Fatal("expected nil keyring error")
+	}
+	if err := provider.PublishKeyring(ctx, &keyring.TLSKeyring{Keys: []*keyring.TLSKey{{ID: "k"}}, ActiveKeyID: "k", Term: 1}, identity); err == nil {
+		t.Fatal("expected validation error")
+	}
+	mismatched := testKeyring(t, config.PKIModeSelfSigned, 1, 1)
+	mismatched.Keys[0].KeyPEM = "not-a-private-key"
+	if err := provider.PublishKeyring(ctx, mismatched, identity); err == nil {
+		t.Fatal("expected certificate/key mismatch error")
+	}
+}
+
+func TestPublishKeyringRejectsForeignClusterAndDivergence(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	provider := newStoreProvider(t, client, config.PKIModeSelfSigned)
+	ctx := context.Background()
+	identity := pki.ClusterIdentity{ClusterID: "cluster-a", Generation: 1}
+	kr := testKeyring(t, config.PKIModeSelfSigned, 2, 10)
+	if err := provider.PublishKeyring(ctx, kr, identity); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.PublishKeyring(ctx, testKeyring(t, config.PKIModeSelfSigned, 3, 11), pki.ClusterIdentity{ClusterID: "cluster-b", Generation: 2}); err == nil {
+		t.Fatal("expected foreign-cluster rejection")
+	}
+	divergent := testKeyring(t, config.PKIModeSelfSigned, 2, 10)
+	if err := provider.PublishKeyring(ctx, divergent, identity); err == nil {
+		t.Fatal("expected equal-version divergence error")
+	}
+	if err := provider.PublishKeyring(ctx, kr.Clone(), identity); err != nil {
+		t.Fatalf("same version/digest should be a no-op: %v", err)
+	}
+}
+
+func TestPublishKeyringDecodeAndCacheErrors(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	provider := newStoreProvider(t, client, config.PKIModeSelfSigned)
+	ctx := context.Background()
+	identity := pki.ClusterIdentity{ClusterID: "cluster", Generation: 1}
+	if err := provider.PublishKeyring(ctx, testKeyring(t, config.PKIModeSelfSigned, 1, 1), identity); err != nil {
+		t.Fatal(err)
+	}
+	secret, err := client.CoreV1().Secrets("ns").Get(ctx, "ca", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret.Data[secretKeyKeyring] = []byte("{")
+	if _, err := client.CoreV1().Secrets("ns").Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.PublishKeyring(ctx, testKeyring(t, config.PKIModeSelfSigned, 2, 2), identity); err == nil {
+		t.Fatal("expected corrupt keyring.json error")
+	}
+
+	client = fake.NewSimpleClientset()
+	cacheFile := filepath.Join(t.TempDir(), "cache-file")
+	if err := os.WriteFile(cacheFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider = NewSecretBootstrapProvider(SecretBootstrapConfig{
+		Clientset:  client,
+		Namespace:  "ns",
+		SecretName: "ca",
+		CacheDir:   cacheFile,
+		PKIMode:    config.PKIModeSelfSigned,
+	})
+	if err := provider.PublishKeyring(ctx, testKeyring(t, config.PKIModeSelfSigned, 1, 1), identity); err == nil {
+		t.Fatal("expected cache write error")
+	}
+}
+
+func TestPublishKeyringGetAndCreateFailures(t *testing.T) {
+	ctx := context.Background()
+	identity := pki.ClusterIdentity{ClusterID: "cluster", Generation: 1}
+
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "ca", errors.New("denied"))
+	})
+	provider := newStoreProvider(t, client, config.PKIModeSelfSigned)
+	if err := provider.PublishKeyring(ctx, testKeyring(t, config.PKIModeSelfSigned, 1, 1), identity); err == nil {
+		t.Fatal("expected get error")
+	}
+
+	client = fake.NewSimpleClientset()
+	creates := 0
+	client.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, "ca")
+	})
+	provider = newStoreProvider(t, client, config.PKIModeSelfSigned)
+	if err := provider.PublishKeyring(ctx, testKeyring(t, config.PKIModeSelfSigned, 1, 1), identity); err == nil {
+		t.Fatal("expected create conflict error")
+	}
+	if creates < 2 {
+		t.Fatalf("expected conflict retries, creates=%d", creates)
 	}
 }

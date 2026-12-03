@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -585,5 +586,158 @@ func TestApplyDefaultsPartial(t *testing.T) {
 	ApplyDefaults(&cfg)
 	if cfg.Discovery.ClusterDomain == "" || cfg.TLS.PKIMode == "" || cfg.Storage.BoltTimeout == 0 {
 		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+}
+
+func TestParseExtendedDurationEdgeCases(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"+1d", 24 * time.Hour, false},
+		{"0.5w", 84 * time.Hour, false},
+		{"1w2d3h", 9*24*time.Hour + 3*time.Hour, false},
+		{"1h 2m", 0, true},
+		{"1h!", 0, true},
+		{"1h2m3", 0, true},
+		{strings.Repeat("9", 400) + "d", 0, true},
+		{"999999999999999999999h", 0, true},
+	}
+	for _, tt := range tests {
+		got, err := ParseExtendedDuration(tt.in)
+		if (err != nil) != tt.wantErr {
+			t.Fatalf("ParseExtendedDuration(%q) err = %v, wantErr %v", tt.in, err, tt.wantErr)
+		}
+		if err == nil && got != tt.want {
+			t.Fatalf("ParseExtendedDuration(%q) = %v, want %v", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestLoadFromFileErrorBranches(t *testing.T) {
+	dir := t.TempDir()
+	invalidYAML := filepath.Join(dir, "invalid.yaml")
+	if err := os.WriteFile(invalidYAML, []byte("discovery: [unterminated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromFile(invalidYAML, "RAFT_TEST"); err == nil {
+		t.Fatal("expected config read error")
+	}
+
+	badDuration := filepath.Join(dir, "duration.yaml")
+	if err := os.WriteFile(badDuration, []byte("apply_timeout: not-a-duration\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromFile(badDuration, "RAFT_TEST"); err == nil {
+		t.Fatal("expected decode error")
+	}
+
+	zeroReplicas := filepath.Join(dir, "replicas.yaml")
+	if err := os.WriteFile(zeroReplicas, []byte("discovery:\n  replicas: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromFile(zeroReplicas, "RAFT_TEST"); err == nil {
+		t.Fatal("expected raw validation error")
+	}
+
+	t.Setenv("RAFT_DIR", "/tmp/default-prefix")
+	cfg, err := LoadFromFile("", "")
+	if err != nil {
+		t.Fatalf("LoadFromFile with default prefix: %v", err)
+	}
+	if cfg.Dir != "/tmp/default-prefix" {
+		t.Fatalf("default-prefix dir = %q", cfg.Dir)
+	}
+}
+
+func TestDecodeSettingsWeakSlice(t *testing.T) {
+	var cfg Config
+	if err := DecodeSettings(map[string]any{
+		"tls": map[string]any{"extra_sans": "one.example,two.example"},
+	}, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TLS.ExtraSANs) != 2 || cfg.TLS.ExtraSANs[1] != "two.example" {
+		t.Fatalf("extra sans = %v", cfg.TLS.ExtraSANs)
+	}
+	cfg = Config{}
+	if err := DecodeSettings(map[string]any{
+		"tls": map[string]any{"extra_sans": ""},
+	}, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TLS.ExtraSANs) != 0 {
+		t.Fatalf("empty extra sans = %v", cfg.TLS.ExtraSANs)
+	}
+	var target struct {
+		Value string
+	}
+	if err := DecodeSettings(map[string]any{"value": "plain"}, &target); err != nil || target.Value != "plain" {
+		t.Fatalf("plain string = %q err=%v", target.Value, err)
+	}
+	if err := DecodeSettings(map[string]any{}, nil); err == nil {
+		t.Fatal("expected decoder creation error for nil result")
+	}
+}
+
+func TestInsertSettingNestedPrefixAndTypedMap(t *testing.T) {
+	dst := map[string]any{}
+	insertSetting(viper.New(), dst, "a.b.c", "v", nil)
+	if dst["a"].(map[string]any)["b"].(map[string]any)["c"] != "v" {
+		t.Fatalf("nested insert = %+v", dst)
+	}
+	if got := exactKeyPrefix(map[string]string{"a.b": "v"}, "a.b.c"); got != "a.b" {
+		t.Fatalf("exactKeyPrefix = %q", got)
+	}
+	if got := exactKeyPrefix(42, "a"); got != "" {
+		t.Fatalf("exactKeyPrefix non-map = %q", got)
+	}
+}
+
+func TestValidateRawAdditionalBranches(t *testing.T) {
+	negative := DefaultConfig()
+	negative.Discovery.Replicas = -1
+	if err := ValidateRaw(&negative); err == nil {
+		t.Fatal("expected negative replicas error")
+	}
+	outOfRange := DefaultConfig()
+	outOfRange.Discovery.RaftPort = 70000
+	if err := ValidateRaw(&outOfRange); err == nil {
+		t.Fatal("expected raft port range error")
+	}
+	if err := ValidateRaw(nil); err == nil {
+		t.Fatal("expected nil config error")
+	}
+	if got := bindPort("not-a-host-port"); got != 0 {
+		t.Fatalf("bindPort = %d", got)
+	}
+}
+
+func TestValidateAdditionalBranches(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"wildcard advertise", func(c *Config) { c.AdvertiseAddr = "0.0.0.0:8081" }},
+		{"ambiguous discovery", func(c *Config) {
+			c.Discovery.Peers = []PeerConfig{{ID: "a", Address: "a:1"}}
+			c.Discovery.StatefulSetName = "sts"
+			c.Discovery.HeadlessService = "svc"
+			c.Discovery.Namespace = "ns"
+		}},
+		{"short at-rest key", func(c *Config) { c.Storage.AtRestKey = "short" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.mutate(&cfg)
+			if err := Validate(&cfg, false); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+	if isUnroutable("example.com:8081") {
+		t.Fatal("routable address classified as unroutable")
 	}
 }

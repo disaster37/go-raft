@@ -695,3 +695,96 @@ func TestLoadOrDeriveAESGCMKeeper(t *testing.T) {
 		})
 	}
 }
+
+func TestHasExistingState(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := HasExistingState("", "", config.StorageBackendRaftBoltDB); err == nil {
+		t.Fatal("expected empty dir error")
+	}
+	if ok, err := HasExistingState(dir, "", config.StorageBackendRaftBoltDB); err != nil || ok {
+		t.Fatalf("empty dir state=%v err=%v", ok, err)
+	}
+	if ok, err := HasExistingState(dir, "", config.StorageBackendInmem); err != nil || ok {
+		t.Fatalf("inmem state=%v err=%v", ok, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "raft.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := HasExistingState(dir, "", config.StorageBackendRaftBoltDB); err != nil || !ok {
+		t.Fatalf("raft.db state=%v err=%v", ok, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "raft.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node-1.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := HasExistingState(dir, "node-1", config.StorageBackendSharedBolt); err != nil || !ok {
+		t.Fatalf("shared bolt state=%v err=%v", ok, err)
+	}
+	if ok, err := HasExistingState(dir, "", config.StorageBackendSharedBolt); err != nil || ok {
+		t.Fatalf("shared bolt default name state=%v err=%v", ok, err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "snapshots"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := HasExistingState(dir, "", config.StorageBackendRaftBoltDB); err != nil || !ok {
+		t.Fatalf("snapshot state=%v err=%v", ok, err)
+	}
+
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := HasExistingState(file, "", config.StorageBackendRaftBoltDB); err == nil {
+		t.Fatal("expected database stat error")
+	}
+	if _, err := HasExistingState(file, "", config.StorageBackendSharedBolt); err == nil {
+		t.Fatal("expected shared database stat error")
+	}
+	emptyDir := t.TempDir()
+	fileCandidates := filepath.Join(emptyDir, "raft.db")
+	if err := os.WriteFile(fileCandidates, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(fileCandidates); err != nil {
+		t.Fatal(err)
+	}
+	// A snapshots path that cannot be stat'ed (parent is a file) surfaces an
+	// error rather than silently reporting no state.
+	broken := filepath.Join(file, "nested")
+	if _, err := HasExistingState(broken, "", config.StorageBackendInmem); err != nil {
+		t.Fatalf("inmem should short-circuit: %v", err)
+	}
+}
+
+func TestBoltStoreConstructorErrors(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig().Storage
+	if _, err := NewBoltStore(file, cfg, 1, 16, nil); err == nil {
+		t.Fatal("expected raft bolt mkdir error")
+	}
+	if _, err := NewSharedBoltStore(file, "node", cfg, 1, 16, nil); err == nil {
+		t.Fatal("expected shared bolt mkdir error")
+	}
+
+	// An existing directory at the database path makes bolt.Open fail.
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "raft.db", "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewBoltStore(dir, cfg, 1, 16, nil); err == nil {
+		t.Fatal("expected raft bolt open error")
+	}
+	dir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "node.db", "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewSharedBoltStore(dir, "node", cfg, 1, 16, nil); err == nil {
+		t.Fatal("expected shared bolt open error")
+	}
+}

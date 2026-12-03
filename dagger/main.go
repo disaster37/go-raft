@@ -178,9 +178,14 @@ func (m *GoRaft) Coverage(ctx context.Context, minTotal float64) (string, error)
 func (m *GoRaft) checkCoverageFile(ctx context.Context, coverage *dagger.File, minTotal float64) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, coverageTimeout)
 	defer cancel()
+	// -coverpkg=./... makes the go command concatenate one profile per test
+	// binary, so every block appears once per package under test. Deduplicate
+	// by location (a block is covered when any binary covered it) before
+	// aggregating; otherwise repeated uncovered copies drown out covered ones.
+	// `go tool cover` does not merge duplicate blocks either, so the total is
+	// computed from the same deduplicated set.
 	script := `grep -v '/examples/' coverage.out | grep -v '/test/' > coverage.filtered.out
-go tool cover -func=coverage.filtered.out | tail -1
-awk 'NR>1 { split($1,a,":"); file=a[1]; n=split(file,parts,"/"); pkg=parts[n-1]; stmts=$2; count=$3; total[pkg]+=stmts; if (count+0>0) covered[pkg]+=stmts } END { for (pkg in total) printf "pkg %s %.1f\n", pkg, 100*covered[pkg]/total[pkg] }' coverage.filtered.out`
+awk 'NR>1 { loc=$1; stmts=$2; count=$3+0; if (!(loc in best) || count > best[loc]) { best[loc]=count; stmtsByLoc[loc]=stmts } } END { for (loc in best) { split(loc,a,":"); file=a[1]; n=split(file,parts,"/"); pkg=parts[n-1]; stmts=stmtsByLoc[loc]; total[pkg]+=stmts; totalAll+=stmts; if (best[loc] > 0) { covered[pkg]+=stmts; coveredAll+=stmts } } printf "total:\t(statements)\t%.1f%%\n", 100*coveredAll/totalAll; for (pkg in total) printf "pkg %s %.1f\n", pkg, 100*covered[pkg]/total[pkg] }' coverage.filtered.out`
 	out, err := m.srcContainer().WithFile("coverage.out", coverage).WithExec([]string{"sh", "-c", script}).Stdout(ctx)
 	if err != nil {
 		return "", stepError(ctx, "coverage", coverageTimeout, err)
