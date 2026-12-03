@@ -362,6 +362,36 @@ func TestInternalNilRaftMethods(t *testing.T) {
 	n.closeIdleConnections()
 }
 
+// waitForMemberAddress reconciles until id is committed at address. The
+// background join loop reconciles concurrently, so a single call may observe
+// the member as already removed (re-adding it) instead of reporting an update.
+func waitForMemberAddress(t *testing.T, n *Node, desired []discovery.Peer, id, address string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, _, _, err := n.ReconcileMembership(desired, time.Second); err != nil {
+			t.Fatalf("update reconcile: %v", err)
+		}
+		cfg, err := n.GetConfiguration()
+		if err != nil {
+			t.Fatalf("get configuration: %v", err)
+		}
+		for _, srv := range cfg.Servers {
+			if string(srv.ID) != id {
+				continue
+			}
+			if string(srv.Address) == address {
+				return
+			}
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for %s at %s", id, address)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestInternalReconcileMembershipBranches(t *testing.T) {
 	n := newInternalNode(t)
 	desired := []discovery.Peer{
@@ -373,10 +403,7 @@ func TestInternalReconcileMembershipBranches(t *testing.T) {
 		t.Fatalf("added = %v err=%v", added, err)
 	}
 	desired[1].Address = "127.0.0.1:2"
-	_, updated, _, err := n.ReconcileMembership(desired, time.Second)
-	if err != nil || len(updated) != 1 || updated[0] != "nv" {
-		t.Fatalf("updated = %v err=%v", updated, err)
-	}
+	waitForMemberAddress(t, n, desired, "nv", "127.0.0.1:2", 5*time.Second)
 	deadline := time.Now().Add(5 * time.Second)
 	removedAny := false
 	for time.Now().Before(deadline) {
