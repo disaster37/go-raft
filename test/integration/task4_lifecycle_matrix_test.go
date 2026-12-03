@@ -3,7 +3,8 @@ package integration
 import (
 	"context"
 	"fmt"
-	"os"
+	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ func TestTask4FreshClaimsAndMembershipStability(t *testing.T) {
 						t.Fatalf("close leader: %v", err)
 					}
 					restartAndWait(t, leader, 60*time.Second)
-					if got := membershipFingerprint(t, leader); fmt.Sprint(got) != fmt.Sprint(before) {
+					if got := membershipFingerprint(t, leader); !slices.Equal(got, before) {
 						t.Fatalf("membership changed after leader restart: %v != %v", got, before)
 					}
 					assertConverged(t, nodes, peersFor(nodes), clusterID, 60*time.Second)
@@ -74,7 +75,7 @@ func TestTask4FreshClaimsAndMembershipStability(t *testing.T) {
 							t.Fatalf("close follower: %v", err)
 						}
 						restartAndWait(t, follower, 60*time.Second)
-						if got := membershipFingerprint(t, follower); fmt.Sprint(got) != fmt.Sprint(before) {
+						if got := membershipFingerprint(t, follower); !slices.Equal(got, before) {
 							t.Fatalf("membership changed after follower restart: %v != %v", got, before)
 						}
 						assertConverged(t, nodes, peersFor(nodes), clusterID, 60*time.Second)
@@ -223,7 +224,7 @@ func runRestartEveryOrdinal(t *testing.T, pki config.PKIMode) {
 		}
 		assertConverged(t, nodes, peersFor(nodes), clusterID, 60*time.Second)
 	}
-	if got := membershipFingerprint(t, nodes[0]); fmt.Sprint(got) != fmt.Sprint(before) {
+	if got := membershipFingerprint(t, nodes[0]); !slices.Equal(got, before) {
 		t.Fatalf("membership changed across phase restarts: %v != %v", got, before)
 	}
 	assertConverged(t, nodes, peersFor(nodes), clusterID, 90*time.Second)
@@ -373,7 +374,7 @@ func runStaleSnapshotRestore(t *testing.T, pki config.PKIMode, backend config.St
 
 func clearNodeLogs(t *testing.T, n *testNode) {
 	t.Helper()
-	backend, err := storage.OpenBackend(n.dir, nodeIDForNode(n), n.cfg.Storage, n.cfg.SnapshotRetain, n.cfg.RaftLogCacheSize, os.Stderr)
+	backend, err := storage.OpenBackend(n.dir, nodeIDForNode(n), n.cfg.Storage, n.cfg.SnapshotRetain, n.cfg.RaftLogCacheSize, io.Discard)
 	if err != nil {
 		t.Fatalf("open backend for log reset: %v", err)
 	}
@@ -461,7 +462,7 @@ func runScaleMatrix(t *testing.T, pki config.PKIMode, backend config.StorageBack
 	source.setPeers(initial...)
 	order := watchRemovalOrder(t, nodes[0], 1, 60*time.Second)
 	wantOrder := []string{nodeID(4), nodeID(3), nodeID(2), nodeID(1)}
-	if fmt.Sprint(order) != fmt.Sprint(wantOrder) {
+	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("removal order = %v, want highest-first %v", order, wantOrder)
 	}
 	if ids := sortedConfigIDs(nodes[0]); len(ids) != 1 || ids[0] != nodeID(0) {
@@ -486,9 +487,8 @@ func runScaleMatrix(t *testing.T, pki config.PKIMode, backend config.StorageBack
 	for _, n := range nodes[1:] {
 		drainRemovedAndClose(t, n)
 	}
-	for _, n := range nodes[1:3] {
-		restores[nodeIndex(nodes, n)].Store(0)
-	}
+	restores[1].Store(0)
+	restores[2].Store(0)
 	source.setPeers(peersFor(nodes[:3])...)
 	restartTestNode(t, nodes[1])
 	restartTestNode(t, nodes[2])
@@ -513,13 +513,4 @@ func runScaleMatrix(t *testing.T, pki config.PKIMode, backend config.StorageBack
 	if ids := sortedConfigIDs(nodes[0]); len(ids) != 3 {
 		t.Fatalf("after retained-PVC rejoin servers = %v", ids)
 	}
-}
-
-func nodeIndex(nodes []*testNode, target *testNode) int {
-	for i, n := range nodes {
-		if n == target {
-			return i
-		}
-	}
-	return -1
 }
