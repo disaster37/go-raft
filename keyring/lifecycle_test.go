@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/disaster37/go-raft/config"
+	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/transport"
 )
 
@@ -154,6 +156,266 @@ func newTestManager(t *testing.T, dir, clusterID string) (*Manager, *transport.D
 		t.Fatal(err)
 	}
 	return manager, provider
+}
+
+func sharedCAKeyForTest(t *testing.T, ca *pki.MintingCA, id string) *TLSKey {
+	t.Helper()
+	certPEM, keyPEM, err := ca.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := pki.ParsePEMCert(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &TLSKey{
+		ID:          id,
+		PKIMode:     string(config.PKIModeSharedCA),
+		CertPEM:     certPEM,
+		KeyPEM:      string(keyPEM),
+		CreatedTime: time.Now().UTC(),
+		NotAfter:    cert.NotAfter,
+		IsCA:        true,
+	}
+}
+
+func writeLeafForTest(t *testing.T, dir string, ca *pki.MintingCA) []byte {
+	t.Helper()
+	certPEM, keyPEM, err := ca.IssuePeerCertificate("node", "org", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := append(append([]byte(nil), certPEM...), keyPEM...)
+	if err := os.WriteFile(filepath.Join(dir, pki.LeafFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func assertCachedLeafSignedBy(t *testing.T, dir string, ca *pki.MintingCA) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, pki.LeafFileName))
+	if err != nil {
+		t.Fatalf("read leaf.pem: %v", err)
+	}
+	pair, err := tls.X509KeyPair(raw, raw)
+	if err != nil {
+		t.Fatalf("leaf.pem is not a valid pair: %v", err)
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pki.ReusableNodeCert(cert, ca, "node", nil, nil, time.Minute, time.Now()) {
+		t.Fatal("leaf.pem was not revalidated against the selected keyring CA")
+	}
+}
+
+func assertPresentationSignedBy(t *testing.T, provider *transport.DynamicTLSProvider, ca *pki.MintingCA) {
+	t.Helper()
+	view := provider.CurrentKeyringView()
+	if view == nil || len(view.Presentation.Certificate) == 0 {
+		t.Fatal("provider has no presentation leaf")
+	}
+	cert, err := x509.ParseCertificate(view.Presentation.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pki.ReusableNodeCert(cert, ca, "node", nil, nil, time.Minute, time.Now()) {
+		t.Fatal("provider presentation leaf does not match the selected keyring CA")
+	}
+}
+
+func TestManagerRevalidatesSharedCALeafAgainstSelectedKey(t *testing.T) {
+	dir := t.TempDir()
+	caOld, err := pki.NewMintingCA("old", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caNew, err := pki.NewMintingCA("new", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := sharedCAKeyForTest(t, caOld, "old")
+	newKey := sharedCAKeyForTest(t, caNew, "new")
+
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer leaf, older cache: the selected keyring is authoritative and the
+	// leaf is reissued from the old CA.
+	writeLeafForTest(t, dir, caNew)
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{oldKey}, ActiveKeyID: oldKey.ID, Term: 1}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatalf("install older cache: %v", err)
+	}
+	assertCachedLeafSignedBy(t, dir, caOld)
+	assertPresentationSignedBy(t, provider, caOld)
+
+	// Older leaf, newer cache: again the selected keyring wins.
+	writeLeafForTest(t, dir, caOld)
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{newKey}, ActiveKeyID: newKey.ID, Term: 2}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatalf("install newer cache: %v", err)
+	}
+	assertCachedLeafSignedBy(t, dir, caNew)
+	assertPresentationSignedBy(t, provider, caNew)
+
+	// STAGED: presentation is the pending key, not merely ActiveKeyID. An
+	// old-active leaf in the cache must be replaced by a pending-key leaf.
+	writeLeafForTest(t, dir, caOld)
+	staged := &TLSKeyring{
+		Keys:        []*TLSKey{oldKey.CloneKey(), newKey.CloneKey()},
+		ActiveKeyID: oldKey.ID,
+		Term:        3,
+	}
+	if _, err := manager.InstallTLSKeyring(staged, InstallOptions{Source: "test"}); err != nil {
+		t.Fatalf("install staged: %v", err)
+	}
+	view := provider.CurrentKeyringView()
+	if view == nil || view.PresentationKeyID != newKey.ID {
+		t.Fatalf("presentation = %+v, want pending key", view)
+	}
+	assertCachedLeafSignedBy(t, dir, caNew)
+	assertPresentationSignedBy(t, provider, caNew)
+
+	// Restarting over the same staged keyring reuses the pending leaf.
+	restartedProvider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	restarted, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    restartedProvider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.InstallTLSKeyring(staged.Clone(), InstallOptions{Source: "restart"}); err != nil {
+		t.Fatalf("staged restart: %v", err)
+	}
+	assertCachedLeafSignedBy(t, dir, caNew)
+	if view := restartedProvider.CurrentKeyringView(); view == nil || view.PresentationKeyID != newKey.ID {
+		t.Fatalf("restarted presentation = %+v", view)
+	}
+}
+
+func TestManagerPreservesOldViewAndRejectsPrunedTrust(t *testing.T) {
+	dir := t.TempDir()
+	caOld, err := pki.NewMintingCA("old", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caNew, err := pki.NewMintingCA("new", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := sharedCAKeyForTest(t, caOld, "old")
+	newKey := sharedCAKeyForTest(t, caNew, "new")
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{oldKey}, ActiveKeyID: oldKey.ID, Term: 1}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	oldView := provider.CurrentKeyringView()
+	if oldView == nil {
+		t.Fatal("old view missing")
+	}
+	oldCert, err := x509.ParseCertificate(oldView.Presentation.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{newKey}, ActiveKeyID: newKey.ID, Term: 2}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	newView := provider.CurrentKeyringView()
+	if newView == nil {
+		t.Fatal("new view missing")
+	}
+	newCert, err := x509.ParseCertificate(newView.Presentation.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The old view remains usable for its own trust root.
+	if _, err := oldCert.Verify(x509.VerifyOptions{Roots: oldView.CAPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
+		t.Fatalf("old view no longer verifies old trust: %v", err)
+	}
+	// Pruned trust is not silently accepted.
+	if _, err := newCert.Verify(x509.VerifyOptions{Roots: oldView.CAPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {
+		t.Fatal("pruned trust accepted the new certificate")
+	}
+}
+
+func TestManagerManualCertsPreserveLegacyFiles(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := pki.NewMintingCA("ca", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := ca.IssuePeerCertificate("node", "org", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, pki.LegacyCertFileName)
+	keyPath := filepath.Join(dir, pki.LegacyKeyFileName)
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+		ManualCerts:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sharedCAKeyForTest(t, ca, "ca")
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{key}, ActiveKeyID: key.ID, Term: 1}, InstallOptions{Source: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(certPath); err != nil || !bytes.Equal(got, certPEM) {
+		t.Fatalf("manual node.crt changed: err=%v", err)
+	}
+	if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, keyPEM) {
+		t.Fatalf("manual node.key changed: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, pki.LeafFileName)); !os.IsNotExist(err) {
+		t.Fatalf("manual mode wrote leaf.pem: %v", err)
+	}
 }
 
 func TestManagerNonRegressingInstall(t *testing.T) {

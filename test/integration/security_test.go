@@ -115,7 +115,7 @@ func TestSecurityFilePermissions(t *testing.T) {
 		{filepath.Join(dir, "snapshots"), 0o700},
 		{filepath.Join(dir, "raft.db"), 0o600},
 		{filepath.Join(dir, "node-id"), 0o600},
-		{filepath.Join(dir, "tls", "node.key"), 0o600},
+		{filepath.Join(dir, "tls", "leaf.pem"), 0o600},
 		{filepath.Join(dir, "tls", "ca.key"), 0o600},
 	}
 	for _, check := range checks {

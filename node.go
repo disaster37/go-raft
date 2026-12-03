@@ -63,6 +63,10 @@ type NodeOptions struct {
 	// OnKeyringInstalled is a nonblocking notification invoked with the
 	// actually installed keyring.
 	OnKeyringInstalled func(*keyring.TLSKeyring)
+	// ConfigureRotator optionally decorates the production rotator
+	// configuration after all production wiring is applied. Required
+	// dependencies (Applier, Manager, Gate, TransitionMu) must remain set.
+	ConfigureRotator func(*keyring.RotatorConfig)
 }
 
 // Node manages the full lifecycle of a HashiCorp Raft instance, storage
@@ -465,6 +469,12 @@ func (n *Node) Start(ctx context.Context) (err error) {
 			rotatorCfg.BeforeActivate = publisher.BeforeActivate
 			rotatorCfg.AfterPrune = publisher.AfterPrune
 		}
+		if n.opts.ConfigureRotator != nil {
+			n.opts.ConfigureRotator(&rotatorCfg)
+		}
+		if err := validateRotatorConfig(rotatorCfg); err != nil {
+			return err
+		}
 		n.rotator = keyring.NewPhasedRotator(rotatorCfg)
 		n.wg.Add(1)
 		go func() {
@@ -494,6 +504,20 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		n.startKeyringRetryLoop(n.ctx)
 	}()
 
+	return nil
+}
+
+func validateRotatorConfig(cfg keyring.RotatorConfig) error {
+	switch {
+	case cfg.Applier == nil:
+		return fmt.Errorf("configure rotator: applier is required")
+	case cfg.Manager == nil:
+		return fmt.Errorf("configure rotator: manager is required")
+	case cfg.Gate == nil:
+		return fmt.Errorf("configure rotator: transition gate is required")
+	case cfg.TransitionMu == nil:
+		return fmt.Errorf("configure rotator: transition lock is required")
+	}
 	return nil
 }
 
@@ -579,6 +603,7 @@ func (n *Node) setupTLS(ctx context.Context) error {
 		DisconnectOnSwap: n.closeIdleConnections,
 		Logger:           n.logger,
 		Metrics:          n.metrics,
+		ManualCerts:      manual,
 	}
 	if n.opts.OnKeyringInstalled != nil {
 		managerConfig.Notification = n.opts.OnKeyringInstalled
@@ -672,14 +697,25 @@ func (n *Node) setupTLS(ctx context.Context) error {
 		if caErr != nil {
 			return fmt.Errorf("load bootstrap CA: %w", caErr)
 		}
-		certPEM, keyPEM, issueErr := pki.IssueOrReuseNodeCert(tlsDir, ca, n.commonName(), n.cfg.TLS.Organization, n.dnsNames(), n.ipAddrs(), n.cfg.TLS.Validity, n.cfg.TLS.SafetyMargin)
+		material, issueErr := pki.LoadOrIssueLeaf(pki.LeafOptions{
+			Dir:            tlsDir,
+			Mode:           pki.LeafModeSharedCA,
+			CA:             ca,
+			CommonName:     n.commonName(),
+			Organization:   n.cfg.TLS.Organization,
+			DNSNames:       n.dnsNames(),
+			IPAddrs:        n.ipAddrs(),
+			Validity:       n.cfg.TLS.Validity,
+			SafetyMargin:   n.cfg.TLS.SafetyMargin,
+			PreserveLegacy: manual,
+		})
 		if issueErr != nil {
 			return issueErr
 		}
-		leaf, err = tls.X509KeyPair(certPEM, keyPEM)
-		if err != nil {
-			return fmt.Errorf("parse node leaf: %w", err)
+		if err := material.Commit(); err != nil {
+			return err
 		}
+		leaf = material.Certificate
 	}
 	n.tlsProvider = transport.NewDynamicTLSProvider(leaf, pool, pool, n.cfg.TLS.ClientAuth)
 	managerConfig.TLSProvider = n.tlsProvider

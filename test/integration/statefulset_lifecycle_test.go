@@ -65,6 +65,24 @@ func (d *dynamicDesired) setPeers(peers ...discovery.Peer) {
 	d.peers = append([]discovery.Peer(nil), peers...)
 }
 
+func (d *dynamicDesired) failWith(err error) {
+	d.mu.Lock()
+	d.fail = err
+	d.mu.Unlock()
+}
+
+func (d *dynamicDesired) clearFailure() {
+	d.mu.Lock()
+	d.fail = nil
+	d.mu.Unlock()
+}
+
+func (d *dynamicDesired) view() ([]discovery.Peer, int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]discovery.Peer(nil), d.peers...), d.generation
+}
+
 func (d *dynamicDesired) ResolveDesiredPeers(context.Context) ([]discovery.Peer, int64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

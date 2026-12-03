@@ -94,6 +94,11 @@ func (f *fakeRecoveryStore) materialLocked() *pki.BootstrapMaterial {
 
 func startClaimNode(t *testing.T, dir string, store *fakeRecoveryStore) *Node {
 	t.Helper()
+	return startClaimNodeWithOptions(t, dir, store, nil)
+}
+
+func startClaimNodeWithOptions(t *testing.T, dir string, store *fakeRecoveryStore, mutate func(*NodeOptions)) *Node {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +117,11 @@ func startClaimNode(t *testing.T, dir string, store *fakeRecoveryStore) *Node {
 	cfg.TLS.RotationPeriod = time.Hour
 	cfg.Autopilot.Enabled = false
 	cfg.Join.Interval = 50 * time.Millisecond
-	n, err := NewNode(context.Background(), &cfg, NodeOptions{CustomListener: ln, BootstrapProvider: store})
+	opts := NodeOptions{CustomListener: ln, BootstrapProvider: store}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	n, err := NewNode(context.Background(), &cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,6 +336,62 @@ func TestKeyringInstalledSingleServerGate(t *testing.T) {
 	}
 	if ok, _ := n.KeyringInstalled(context.Background(), kr, "not-the-required-digest"); ok {
 		t.Fatal("a divergent digest must block the gate")
+	}
+}
+
+type nonBlockingDenyGate struct{}
+
+func (nonBlockingDenyGate) KeyringInstalled(context.Context, *keyring.TLSKeyring, string) (bool, error) {
+	return false, nil
+}
+
+func TestValidateRotatorConfigRequiresProductionDependencies(t *testing.T) {
+	n := &Node{}
+	mu := &sync.Mutex{}
+	base := keyring.RotatorConfig{Applier: n, Manager: &keyring.Manager{}, Gate: nonBlockingDenyGate{}, TransitionMu: mu}
+	if err := validateRotatorConfig(base); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	cases := []struct {
+		name string
+		cfg  keyring.RotatorConfig
+	}{
+		{"applier", keyring.RotatorConfig{Manager: base.Manager, Gate: base.Gate, TransitionMu: mu}},
+		{"manager", keyring.RotatorConfig{Applier: n, Gate: base.Gate, TransitionMu: mu}},
+		{"gate", keyring.RotatorConfig{Applier: n, Manager: base.Manager, TransitionMu: mu}},
+		{"lock", keyring.RotatorConfig{Applier: n, Manager: base.Manager, Gate: base.Gate}},
+	}
+	for _, tc := range cases {
+		if err := validateRotatorConfig(tc.cfg); err == nil {
+			t.Fatalf("missing %s dependency was accepted", tc.name)
+		}
+	}
+}
+
+func TestConfigureRotatorSeamRunsAfterProductionWiring(t *testing.T) {
+	store := &fakeRecoveryStore{}
+	var captured keyring.RotatorConfig
+	node := startClaimNodeWithOptions(t, t.TempDir(), store, func(opts *NodeOptions) {
+		opts.ConfigureRotator = func(cfg *keyring.RotatorConfig) {
+			captured = *cfg
+			if cfg.Applier == nil || cfg.Manager == nil || cfg.Gate == nil || cfg.TransitionMu == nil {
+				t.Error("production rotator dependencies were not wired before ConfigureRotator")
+			}
+			if cfg.Seed == nil || cfg.BeforeActivate == nil && cfg.AfterPrune == nil {
+				// Seed is always production-wired; at least one publication
+				// hook must exist for a store-backed node.
+				t.Error("production rotator seed/publication wiring is missing")
+			}
+			// Tests may decorate the gate without touching the real
+			// applier, transition lock, or publication hooks.
+			cfg.Gate = nonBlockingDenyGate{}
+		}
+	})
+	if node == nil {
+		t.Fatal("node did not start")
+	}
+	if captured.Applier == nil || captured.Manager == nil || captured.Gate == nil || captured.TransitionMu == nil {
+		t.Fatal("ConfigureRotator did not observe production wiring")
 	}
 }
 

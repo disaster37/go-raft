@@ -12,6 +12,7 @@ import (
 	"github.com/disaster37/go-raft/internal/fileutil"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/observ"
+	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/storage"
 )
 
@@ -245,7 +246,7 @@ func (n *Node) cleanRejoinIfTombstoned(ctx context.Context, _ bool) error {
 	if err := keyring.DeleteCache(n.cachePath()); err != nil {
 		return fmt.Errorf("clean rejoin: delete keyring cache: %w", err)
 	}
-	for _, name := range []string{"leaf.pem", "node.crt", "node.key"} {
+	for _, name := range []string{pki.LeafFileName, pki.LegacyCertFileName, pki.LegacyKeyFileName} {
 		if err := os.Remove(filepath.Join(n.tlsDirPath(), name)); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("clean rejoin: remove %s: %w", name, err)
 		}
