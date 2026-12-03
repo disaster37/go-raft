@@ -247,6 +247,250 @@ func (n *Node) resolveRecoverySource(ctx context.Context, hasState bool) error {
 	}
 }
 
+// startKeyringRefreshLoop periodically reconciles a newer committed Secret
+// bundle as a durable transport/cache hint. It never writes FSM state or
+// advances Raft indexes.
+func (n *Node) startKeyringRefreshLoop(ctx context.Context) {
+	interval := n.cfg.TLS.RotationCheckInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	initial := time.Second
+	if initial > interval {
+		initial = interval
+	}
+	delay := initial
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if n.closed.Load() {
+			return
+		}
+		if n.draining.Load() {
+			// Drain is terminal; do not refresh while shutting down.
+			timer.Reset(initial)
+			continue
+		}
+		if err := n.refreshRecoveryKeyring(ctx, interval); err != nil {
+			n.logger.Warn("keyring recovery refresh failed", map[string]any{"error": err.Error()})
+			if delay < interval {
+				delay *= 2
+				if delay > interval {
+					delay = interval
+				}
+			}
+		} else {
+			delay = initial
+		}
+		timer.Reset(delay)
+	}
+}
+
+// refreshRecoveryKeyring applies one newer committed Secret bundle. It
+// enforces cluster identity, generation, strict version progression, and local
+// validity before touching the provider. Transient read failures leave the
+// current provider unchanged.
+func (n *Node) refreshRecoveryKeyring(ctx context.Context, timeout time.Duration) error {
+	if n.closed.Load() || n.draining.Load() || !n.started.Load() {
+		return nil
+	}
+	if n.keyringStore == nil || n.keyringManager == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, timeout)
+	kr, identity, err := n.keyringStore.LoadKeyring(loadCtx)
+	cancel()
+	if err != nil {
+		if errors.Is(err, pki.ErrRecoverySourceNotFound) {
+			return nil
+		}
+		return fmt.Errorf("refresh keyring source: %w", err)
+	}
+	if kr == nil {
+		return nil
+	}
+	// A generation mismatch is owned by startup recovery fencing, not the
+	// runtime refresh loop.
+	if identity.ClusterID != n.clusterID || identity.Generation != n.generation {
+		return nil
+	}
+	if err := kr.Validate(); err != nil {
+		return fmt.Errorf("refresh keyring validation: %w", err)
+	}
+	digest, err := kr.CanonicalDigest(n.clusterID)
+	if err != nil {
+		return err
+	}
+	current := n.keyringManager.CurrentKeyring()
+	if current != nil {
+		switch kr.CompareVersion(current) {
+		case -1:
+			// An older Secret view must never downgrade or clear a newer
+			// required recovery state.
+			return nil
+		case 0:
+			if digest == n.keyringManager.InstalledDigest() {
+				n.reconcileRecoveryObservation(kr)
+				// A matching observation may clear a previously divergent
+				// Secret, but only after the manager successfully retries the
+				// same committed state.
+				if n.effectiveKeyringInstallError() != "" {
+					if _, retryErr := n.keyringManager.InstallTLSKeyring(kr, keyring.InstallOptions{Source: "refresh"}); retryErr != nil {
+						n.recordRecoveryFailure(kr, digest, retryErr)
+						return retryErr
+					}
+				}
+				if n.recoveryBlocked() || n.effectiveKeyringInstallError() != "" {
+					n.keyringReady.Store(false)
+					n.publishReadiness(false)
+					return nil
+				}
+				n.keyringReady.Store(true)
+				n.requestReadinessUpdate()
+				return nil
+			}
+			// Equal version with a different digest is divergence; install so
+			// the manager records the error and readiness stays false.
+		}
+	}
+	_, installErr := n.keyringManager.InstallTLSKeyring(kr, keyring.InstallOptions{Source: "refresh"})
+	if installErr != nil {
+		n.recordRecoveryFailure(kr, digest, installErr)
+		return installErr
+	}
+	n.clearRecoveryRequirement()
+	n.keyringReady.Store(true)
+	n.requestReadinessUpdate()
+	return nil
+}
+
+func (n *Node) recordRecoveryFailure(kr *keyring.TLSKeyring, digest string, err error) {
+	n.setRecoveryRequirement(kr, digest, err)
+	n.keyringReady.Store(false)
+	n.publishReadiness(false)
+}
+
+func (n *Node) setRecoveryRequirement(kr *keyring.TLSKeyring, digest string, err error) {
+	if kr == nil || err == nil {
+		return
+	}
+	n.recoveryMu.Lock()
+	n.recoveryRequiredTerm = kr.Term
+	n.recoveryRequiredIdx = kr.AppliedIndex
+	n.recoveryRequiredDig = digest
+	n.recoveryError = err.Error()
+	n.recoveryMu.Unlock()
+}
+
+func (n *Node) clearRecoveryRequirement() {
+	n.recoveryMu.Lock()
+	n.recoveryRequiredTerm = 0
+	n.recoveryRequiredIdx = 0
+	n.recoveryRequiredDig = ""
+	n.recoveryError = ""
+	n.recoveryMu.Unlock()
+}
+
+// reconcileRecoveryObservation clears a recorded recovery failure once the
+// Secret again reports a state at or after the failed observation.
+func (n *Node) reconcileRecoveryObservation(kr *keyring.TLSKeyring) {
+	if kr == nil {
+		return
+	}
+	n.recoveryMu.Lock()
+	defer n.recoveryMu.Unlock()
+	if n.recoveryRequiredDig == "" {
+		return
+	}
+	required := &keyring.TLSKeyring{Term: n.recoveryRequiredTerm, AppliedIndex: n.recoveryRequiredIdx}
+	if kr.CompareVersion(required) >= 0 {
+		n.recoveryRequiredTerm = 0
+		n.recoveryRequiredIdx = 0
+		n.recoveryRequiredDig = ""
+		n.recoveryError = ""
+	}
+}
+
+// clearRecoveryIfSatisfied clears the requirement only when the installed
+// state is at least the required version (and matches its digest at the same
+// version). Older FSM retries therefore cannot clear a newer requirement.
+func (n *Node) clearRecoveryIfSatisfied() {
+	if n.keyringManager == nil {
+		return
+	}
+	current := n.keyringManager.CurrentKeyring()
+	digest := n.keyringManager.InstalledDigest()
+	n.recoveryMu.Lock()
+	defer n.recoveryMu.Unlock()
+	if n.recoveryRequiredDig == "" {
+		return
+	}
+	if current == nil {
+		return
+	}
+	required := &keyring.TLSKeyring{Term: n.recoveryRequiredTerm, AppliedIndex: n.recoveryRequiredIdx}
+	switch current.CompareVersion(required) {
+	case -1:
+		return
+	case 0:
+		if digest != n.recoveryRequiredDig {
+			return
+		}
+	}
+	n.recoveryRequiredTerm = 0
+	n.recoveryRequiredIdx = 0
+	n.recoveryRequiredDig = ""
+	n.recoveryError = ""
+}
+
+func (n *Node) recoveryBlocked() bool {
+	n.recoveryMu.Lock()
+	defer n.recoveryMu.Unlock()
+	if n.recoveryRequiredDig == "" {
+		return false
+	}
+	if n.keyringManager == nil {
+		return true
+	}
+	current := n.keyringManager.CurrentKeyring()
+	if current == nil {
+		return true
+	}
+	required := &keyring.TLSKeyring{Term: n.recoveryRequiredTerm, AppliedIndex: n.recoveryRequiredIdx}
+	switch current.CompareVersion(required) {
+	case -1:
+		return true
+	case 0:
+		return n.keyringManager.InstalledDigest() != n.recoveryRequiredDig
+	default:
+		return false
+	}
+}
+
+// effectiveKeyringInstallError reports the manager's last error combined with
+// any newer required Secret state that the local FSM has not installed yet.
+func (n *Node) effectiveKeyringInstallError() string {
+	managerErr := ""
+	if n.keyringManager != nil {
+		managerErr = n.keyringManager.InstallError()
+	}
+	n.recoveryMu.Lock()
+	recoveryErr := n.recoveryError
+	n.recoveryMu.Unlock()
+	if recoveryErr != "" {
+		return recoveryErr
+	}
+	return managerErr
+}
+
 func (n *Node) pollRecoverySource(ctx context.Context) (*keyring.TLSKeyring, pki.ClusterIdentity, error) {
 	timeout := n.cfg.TLS.SecretPollTimeout
 	if timeout <= 0 {

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -524,6 +525,7 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(tlsConn).Encode(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
+		_ = tlsConn.Close()
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -533,6 +535,62 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("echo was not recorded")
+}
+
+func TestInternalHandleEchoRejectsOversizedAndTrailingPayloads(t *testing.T) {
+	ca, _ := pki.NewMintingCA("ca", "org", time.Hour)
+	certPEM, keyPEM, _ := ca.IssuePeerCertificate("node", "org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
+	leaf, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
+	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: ap}
+
+	valid, err := json.Marshal(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized, err := json.Marshal(autopilot.EchoUpdate{NodeID: strings.Repeat("x", 70*1024), AppliedIndex: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"oversized", oversized},
+		{"trailing", append(append([]byte(nil), valid...), valid...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			defer client.Close()
+			done := make(chan struct{})
+			go func() {
+				n.handleEcho(server)
+				close(done)
+			}()
+			go func() {
+				_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+				tlsConn := tls.Client(client, provider.DialTLSConfig("127.0.0.1"))
+				if err := tlsConn.Handshake(); err != nil {
+					return
+				}
+				_, _ = tlsConn.Write(tc.payload)
+				_ = tlsConn.Close()
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("echo handler did not reject the payload")
+			}
+			if _, ok := ap.GetFollowerState("n1"); ok {
+				t.Fatal("rejected echo recorded follower state")
+			}
+		})
+	}
 }
 
 func TestInternalGenerationErrors(t *testing.T) {

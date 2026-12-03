@@ -2,7 +2,10 @@ package raft
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,17 +14,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/discovery"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/observ"
 	"github.com/disaster37/go-raft/pki"
+	"github.com/disaster37/go-raft/transport"
 )
 
 type fakeRecoveryStore struct {
 	mu         sync.Mutex
 	kr         *keyring.TLSKeyring
 	identity   pki.ClusterIdentity
+	loadErr    error
 	claims     int
 	bootstraps int
 	ready      bool
@@ -36,6 +43,9 @@ func (f *fakeRecoveryStore) EnsureBootstrapMaterial(context.Context) (*pki.Boots
 func (f *fakeRecoveryStore) LoadKeyring(context.Context) (*keyring.TLSKeyring, pki.ClusterIdentity, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.loadErr != nil {
+		return nil, f.identity, f.loadErr
+	}
 	if f.kr == nil {
 		return nil, pki.ClusterIdentity{}, pki.ErrRecoverySourceNotFound
 	}
@@ -73,7 +83,20 @@ func (f *fakeRecoveryStore) PublishKeyring(_ context.Context, kr *keyring.TLSKey
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kr = kr.Clone()
-	f.identity = identity
+	// Publication preserves unrelated bootstrap metadata, matching the real
+	// versioned Secret store.
+	if identity.ClusterID != "" {
+		f.identity.ClusterID = identity.ClusterID
+	}
+	if identity.BootstrapToken != "" {
+		f.identity.BootstrapToken = identity.BootstrapToken
+	}
+	if identity.BootstrapState != "" {
+		f.identity.BootstrapState = identity.BootstrapState
+	}
+	if identity.Generation != 0 {
+		f.identity.Generation = identity.Generation
+	}
 	return nil
 }
 
@@ -392,6 +415,338 @@ func TestConfigureRotatorSeamRunsAfterProductionWiring(t *testing.T) {
 	}
 	if captured.Applier == nil || captured.Manager == nil || captured.Gate == nil || captured.TransitionMu == nil {
 		t.Fatal("ConfigureRotator did not observe production wiring")
+	}
+}
+
+func newRefreshTestNode(t *testing.T) (*Node, *keyring.Manager, *fakeRecoveryStore, *keyring.TLSKeyring) {
+	t.Helper()
+	key, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "key-1", "org", nil, nil, time.Hour, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key.AppliedIndex = 1
+	initial := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{key}, ActiveKeyID: key.ID, Term: 1, AppliedIndex: 1}
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := keyring.NewManager(keyring.ManagerConfig{
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSelfSigned,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.InstallTLSKeyring(initial, keyring.InstallOptions{Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeRecoveryStore{kr: initial.Clone(), identity: pki.ClusterIdentity{ClusterID: "cluster", Generation: 1}}
+	n := &Node{
+		clusterID:      "cluster",
+		generation:     1,
+		keyringManager: manager,
+		keyringStore:   store,
+		logger:         observ.NewNoopLogger(),
+		metrics:        observ.NewNoopMetrics(),
+	}
+	n.started.Store(true)
+	return n, manager, store, initial
+}
+
+func nextSelfSignedKeyring(t *testing.T, term, index uint64) *keyring.TLSKeyring {
+	t.Helper()
+	key, err := keyring.GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, fmt.Sprintf("key-%d", term), "org", nil, nil, time.Hour, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key.AppliedIndex = index
+	return &keyring.TLSKeyring{Keys: []*keyring.TLSKey{key}, ActiveKeyID: key.ID, Term: term, AppliedIndex: index}
+}
+
+func TestRecoveryRefreshEnforcesIdentityGenerationAndDrain(t *testing.T) {
+	n, manager, store, _ := newRefreshTestNode(t)
+	ctx := context.Background()
+	newer := nextSelfSignedKeyring(t, 2, 2)
+
+	store.mu.Lock()
+	store.kr = newer.Clone()
+	store.identity = pki.ClusterIdentity{ClusterID: "other-cluster", Generation: 1}
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err != nil {
+		t.Fatalf("cluster mismatch refresh: %v", err)
+	}
+	if manager.CurrentKeyring().Term != 1 {
+		t.Fatal("refresh installed a foreign cluster keyring")
+	}
+
+	store.mu.Lock()
+	store.identity = pki.ClusterIdentity{ClusterID: "cluster", Generation: 2}
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err != nil {
+		t.Fatalf("generation mismatch refresh: %v", err)
+	}
+	if manager.CurrentKeyring().Term != 1 {
+		t.Fatal("refresh repaired a generation mismatch")
+	}
+
+	store.mu.Lock()
+	store.identity = pki.ClusterIdentity{ClusterID: "cluster", Generation: 1}
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err != nil {
+		t.Fatalf("newer refresh: %v", err)
+	}
+	if manager.CurrentKeyring().Term != 2 || !n.keyringReady.Load() {
+		t.Fatalf("newer Secret was not installed: term=%d ready=%v", manager.CurrentKeyring().Term, n.keyringReady.Load())
+	}
+
+	// Drain is terminal and must skip refresh entirely.
+	n.draining.Store(true)
+	newest := nextSelfSignedKeyring(t, 3, 3)
+	store.mu.Lock()
+	store.kr = newest.Clone()
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err != nil {
+		t.Fatalf("draining refresh: %v", err)
+	}
+	if manager.CurrentKeyring().Term != 2 {
+		t.Fatal("refresh ran while draining")
+	}
+	n.draining.Store(false)
+
+	// A transient read failure leaves the provider unchanged.
+	store.mu.Lock()
+	store.loadErr = errors.New("secret API outage")
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err == nil {
+		t.Fatal("expected transient read failure")
+	}
+	if manager.CurrentKeyring().Term != 2 || manager.InstallError() != "" {
+		t.Fatalf("transient read changed provider: term=%d err=%q", manager.CurrentKeyring().Term, manager.InstallError())
+	}
+}
+
+func TestRecoveryRefreshDivergenceCannotBeClearedByOlderFSM(t *testing.T) {
+	n, manager, store, _ := newRefreshTestNode(t)
+	ctx := context.Background()
+	current := manager.CurrentKeyring()
+
+	divergent := nextSelfSignedKeyring(t, current.Term, current.AppliedIndex)
+	store.mu.Lock()
+	store.kr = divergent.Clone()
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err == nil {
+		t.Fatal("expected equal-version divergence")
+	}
+	if !n.recoveryBlocked() || n.effectiveKeyringInstallError() == "" {
+		t.Fatal("divergence did not remain required")
+	}
+	if manager.CurrentKeyring().AppliedIndex != current.AppliedIndex {
+		t.Fatal("divergence changed the installed keyring")
+	}
+
+	// An older FSM retry of the currently installed state may succeed, but it
+	// must not clear the newer required Secret state.
+	if err := n.onKeyring(current.Clone()); err != nil {
+		t.Fatalf("older FSM retry: %v", err)
+	}
+	if !n.recoveryBlocked() || n.effectiveKeyringInstallError() == "" {
+		t.Fatal("older FSM retry cleared the required recovery state")
+	}
+	if n.keyringReady.Load() {
+		t.Fatal("older FSM retry made the node keyring-ready")
+	}
+
+	// A Secret that again matches the installed state clears the requirement.
+	store.mu.Lock()
+	store.kr = current.Clone()
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(ctx, time.Second); err != nil {
+		t.Fatalf("matching Secret refresh: %v", err)
+	}
+	if n.recoveryBlocked() || n.effectiveKeyringInstallError() != "" {
+		t.Fatalf("matching Secret did not clear recovery: %q", n.effectiveKeyringInstallError())
+	}
+	if !n.keyringReady.Load() {
+		t.Fatal("matching Secret did not restore keyring readiness")
+	}
+}
+
+func metricValueForTest(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+	metric:
+		for _, metric := range family.GetMetric() {
+			for key, want := range labels {
+				found := false
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == key && label.GetValue() == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					continue metric
+				}
+			}
+			if metric.GetGauge() != nil {
+				return metric.GetGauge().GetValue()
+			}
+			if metric.GetCounter() != nil {
+				return metric.GetCounter().GetValue()
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+type selfDesired struct{}
+
+func (selfDesired) ResolveDesiredPeers(context.Context) ([]discovery.Peer, int64, error) {
+	return []discovery.Peer{{ID: "node-0", Address: "127.0.0.1:1"}}, 1, nil
+}
+
+func TestDrainIsTerminalAndPublishesReadinessAndMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := observ.NewPrometheusMetrics(reg)
+	n := &Node{
+		cfg:     &config.Config{},
+		logger:  observ.NewNoopLogger(),
+		metrics: metrics,
+		nodeID:  "node-0",
+		desired: selfDesired{},
+	}
+	metrics.SetReadiness(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	mode, err := n.DrainForShutdown(ctx)
+	if err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if mode != ShutdownRestart {
+		t.Fatalf("mode = %q", mode)
+	}
+	if !n.draining.Load() {
+		t.Fatal("drain-requested state was reset")
+	}
+	if n.IsCleanState() {
+		t.Fatal("readiness returned true after drain")
+	}
+	if got := metricValueForTest(t, reg, "raft_ready", nil); got != 0 {
+		t.Fatalf("raft_ready = %v during drain", got)
+	}
+	if got := metricValueForTest(t, reg, "raft_drain_mode", map[string]string{"mode": string(ShutdownRestart)}); got <= 0 {
+		t.Fatalf("restart drain metric = %v", got)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := metricValueForTest(t, reg, "raft_ready", nil); got != 0 {
+		t.Fatalf("raft_ready = %v after close", got)
+	}
+}
+
+type failingDesired struct{}
+
+func (failingDesired) ResolveDesiredPeers(context.Context) ([]discovery.Peer, int64, error) {
+	return nil, 0, errors.New("desired read outage")
+}
+
+type excludingDesired struct{}
+
+func (excludingDesired) ResolveDesiredPeers(context.Context) ([]discovery.Peer, int64, error) {
+	return []discovery.Peer{{ID: "other", Address: "127.0.0.1:1"}}, 1, nil
+}
+
+func TestDrainErrorAndTimeoutMetricsIncludeEmptyMode(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := observ.NewPrometheusMetrics(reg)
+	n := &Node{
+		cfg:     &config.Config{Join: config.JoinConfig{ReconcileTimeout: time.Second}},
+		logger:  observ.NewNoopLogger(),
+		metrics: metrics,
+		nodeID:  "node-0",
+		desired: failingDesired{},
+	}
+	mode, err := n.DrainForShutdown(context.Background())
+	if err == nil || mode != "" {
+		t.Fatalf("mode=%q err=%v", mode, err)
+	}
+	if !n.draining.Load() {
+		t.Fatal("drain error reset the terminal drain state")
+	}
+	if got := metricValueForTest(t, reg, "raft_drain_mode", map[string]string{"mode": "error"}); got <= 0 {
+		t.Fatalf("error drain metric = %v", got)
+	}
+
+	reg = prometheus.NewRegistry()
+	metrics = observ.NewPrometheusMetrics(reg)
+	n = &Node{
+		cfg:     &config.Config{Join: config.JoinConfig{ReconcileTimeout: time.Second}},
+		logger:  observ.NewNoopLogger(),
+		metrics: metrics,
+		nodeID:  "node-0",
+		desired: excludingDesired{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	mode, err = n.DrainForShutdown(ctx)
+	if err == nil || mode != "" {
+		t.Fatalf("timeout mode=%q err=%v", mode, err)
+	}
+	if got := metricValueForTest(t, reg, "raft_drain_mode", map[string]string{"mode": "timeout"}); got <= 0 {
+		t.Fatalf("timeout drain metric = %v", got)
+	}
+	if !n.draining.Load() {
+		t.Fatal("drain timeout reset the terminal drain state")
+	}
+}
+
+func TestKeyringInstallFailurePublishesReadinessFalse(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := observ.NewPrometheusMetrics(reg)
+	metrics.SetReadiness(true)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := keyring.NewManager(keyring.ManagerConfig{
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSelfSigned,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+		CachePath:      filepath.Join(file, keyring.CacheFileName),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		keyringManager: manager,
+		metrics:        metrics,
+		logger:         observ.NewNoopLogger(),
+		readinessWake:  make(chan struct{}, 1),
+	}
+	key := nextSelfSignedKeyring(t, 1, 1)
+	if err := n.onKeyring(key); err == nil {
+		t.Fatal("expected cache failure")
+	}
+	if n.keyringReady.Load() {
+		t.Fatal("keyring-ready remained true after install failure")
+	}
+	if got := metricValueForTest(t, reg, "raft_ready", nil); got != 0 {
+		t.Fatalf("raft_ready = %v after install failure", got)
 	}
 }
 

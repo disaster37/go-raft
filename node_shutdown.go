@@ -3,6 +3,7 @@ package raft
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,17 +44,27 @@ type tombstone struct {
 func (n *Node) DrainForShutdown(ctx context.Context) (mode ShutdownMode, err error) {
 	start := time.Now()
 	defer func() {
-		if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
-			if mode != "" {
-				extended.SetDrainMode(string(mode), time.Since(start).Seconds())
+		label := string(mode)
+		if err != nil {
+			label = "error"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				label = "timeout"
 			}
+		}
+		if label == "" {
+			label = "error"
+		}
+		if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
+			extended.SetDrainMode(label, time.Since(start).Seconds())
 		}
 	}()
 	if n.closed.Load() {
 		return "", ErrAlreadyClosed
 	}
+	// Drain is terminal until Close. It must never be reset, otherwise
+	// readiness and membership/rotation transitions can resume after timeout.
 	n.draining.Store(true)
-	defer n.draining.Store(false)
+	n.publishReadiness(false)
 
 	desired, _, err := n.refreshDesiredPeers(ctx)
 	if err != nil {
@@ -66,6 +77,9 @@ func (n *Node) DrainForShutdown(ctx context.Context) (mode ShutdownMode, err err
 	}
 	selfDesired := n.selfInPeers(desired)
 	if selfDesired {
+		if n.IsRemoved() {
+			return ShutdownObservedRemoval, nil
+		}
 		if n.IsLeader() {
 			n.transferLeadershipBounded(ctx, n.cfg.TerminationGracePeriod/2)
 		}
@@ -299,7 +313,7 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		blockers++
 		return false, nil
 	}
-	if n.keyringManager.InstallError() != "" {
+	if n.effectiveKeyringInstallError() != "" || n.recoveryBlocked() {
 		blockers++
 		return false, nil
 	}

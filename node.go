@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -123,6 +124,14 @@ type Node struct {
 
 	draining atomic.Bool
 
+	readinessWake chan struct{}
+
+	recoveryMu           sync.Mutex
+	recoveryRequiredTerm uint64
+	recoveryRequiredIdx  uint64
+	recoveryRequiredDig  string
+	recoveryError        string
+
 	clusterTransitionMu sync.Mutex
 }
 
@@ -153,13 +162,14 @@ func NewNode(ctx context.Context, cfg *config.Config, opts NodeOptions) (*Node, 
 		resolver = discovery.NewPeerResolver(discoveryConfig(&cfgCopy))
 	}
 	n := &Node{
-		cfg:         &cfgCopy,
-		opts:        opts,
-		logger:      logger,
-		metrics:     metrics,
-		resolver:    resolver,
-		desired:     opts.DesiredPeers,
-		incarnation: newIncarnation(),
+		cfg:           &cfgCopy,
+		opts:          opts,
+		logger:        logger,
+		metrics:       metrics,
+		resolver:      resolver,
+		desired:       opts.DesiredPeers,
+		incarnation:   newIncarnation(),
+		readinessWake: make(chan struct{}, 1),
 	}
 	if store, ok := opts.BootstrapProvider.(keyring.Store); ok {
 		n.keyringStore = store
@@ -461,6 +471,7 @@ func (n *Node) Start(ctx context.Context) (err error) {
 			Gate:           n,
 			TransitionMu:   &n.clusterTransitionMu,
 			SnapshotNow:    n.snapshotNow,
+			IsDraining:     n.draining.Load,
 		}
 		if n.keyringStore != nil {
 			rotatorCfg.BeforeActivate = n.publishRecoveryKeyring
@@ -503,6 +514,18 @@ func (n *Node) Start(ctx context.Context) (err error) {
 		defer n.wg.Done()
 		n.startKeyringRetryLoop(n.ctx)
 	}()
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		n.startReadinessLoop(n.ctx)
+	}()
+	if n.cfg.TLS.Enabled && n.keyringStore != nil && n.keyringManager != nil {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			n.startKeyringRefreshLoop(n.ctx)
+		}()
+	}
 
 	return nil
 }
@@ -529,9 +552,6 @@ func (n *Node) startKeyringRetryLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
-				extended.SetReadiness(n.IsCleanState())
-			}
 			if n.keyringManager == nil || n.fsm == nil {
 				continue
 			}
@@ -546,6 +566,40 @@ func (n *Node) startKeyringRetryLoop(ctx context.Context) {
 				n.logger.Warn("retrying keyring installation failed", map[string]any{"error": err.Error()})
 			}
 		}
+	}
+}
+
+// startReadinessLoop reconciles the readiness metric on a 1-second cadence and
+// on explicit wake-ups from true edges. FSM apply must never call IsCleanState
+// synchronously; it only publishes false or wakes this loop.
+func (n *Node) startReadinessLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.readinessWake:
+			n.publishReadiness(n.IsCleanState())
+		case <-ticker.C:
+			n.publishReadiness(n.IsCleanState())
+		}
+	}
+}
+
+func (n *Node) requestReadinessUpdate() {
+	if n.readinessWake == nil {
+		return
+	}
+	select {
+	case n.readinessWake <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) publishReadiness(ready bool) {
+	if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
+		extended.SetReadiness(ready)
 	}
 }
 
@@ -762,9 +816,18 @@ func (n *Node) onKeyring(kr *keyring.TLSKeyring) error {
 	}
 	if _, err := n.keyringManager.InstallTLSKeyring(kr, keyring.InstallOptions{Source: "fsm"}); err != nil {
 		n.keyringReady.Store(false)
+		n.publishReadiness(false)
 		return err
 	}
+	n.clearRecoveryIfSatisfied()
+	if n.keyringManager.InstallError() != "" || n.recoveryBlocked() {
+		// An older FSM retry must not clear a newer required Secret state.
+		n.keyringReady.Store(false)
+		n.publishReadiness(false)
+		return nil
+	}
 	n.keyringReady.Store(true)
+	n.requestReadinessUpdate()
 	return nil
 }
 
@@ -951,7 +1014,7 @@ func (n *Node) IsCleanState() bool {
 		if !n.keyringReady.Load() {
 			return false
 		}
-		if n.keyringManager.CurrentKeyring() == nil || n.keyringManager.InstallError() != "" {
+		if n.keyringManager.CurrentKeyring() == nil || n.effectiveKeyringInstallError() != "" || n.recoveryBlocked() {
 			return false
 		}
 	}
@@ -1092,6 +1155,7 @@ func (n *Node) RawRaft() *hraft.Raft { return n.raft }
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		n.closed.Store(true)
+		n.publishReadiness(false)
 		n.stopFileWatcher()
 		if n.cancel != nil {
 			n.cancel()
@@ -1182,9 +1246,27 @@ func (n *Node) handleEcho(conn net.Conn) {
 		}
 		rw = tlsConn
 	}
+	// Bound the echo input to 64 KiB plus one byte so an oversized payload is
+	// detectably rejected rather than decoded.
+	const maxEchoPayload = 64 * 1024
+	raw, err := io.ReadAll(io.LimitReader(rw, maxEchoPayload+1))
+	if err != nil {
+		n.logger.Warn("echo handler: read failed", map[string]any{"error": err.Error()})
+		return
+	}
+	if len(raw) > maxEchoPayload {
+		n.logger.Warn("echo handler: oversized payload rejected", map[string]any{"bytes": len(raw)})
+		return
+	}
 	var echo autopilot.EchoUpdate
-	if err := json.NewDecoder(rw).Decode(&echo); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(&echo); err != nil {
 		n.logger.Warn("echo handler: decode failed", map[string]any{"error": err.Error()})
+		return
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
+		n.logger.Warn("echo handler: trailing payload rejected", nil)
 		return
 	}
 	n.onEcho(echo)
@@ -1251,7 +1333,7 @@ func (n *Node) sendEcho() {
 				echo.PresentationKeyID = presentation.ID
 			}
 		}
-		echo.KeyringInstallError = n.keyringManager.InstallError()
+		echo.KeyringInstallError = n.effectiveKeyringInstallError()
 	}
 	_ = json.NewEncoder(w).Encode(echo)
 }

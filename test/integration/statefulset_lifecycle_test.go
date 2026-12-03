@@ -102,22 +102,30 @@ func waitNodeConfiguration(t *testing.T, nodes []*testNode, want int, timeout ti
 	deadline := time.Now().Add(timeout)
 	var last hraft.Configuration
 	for time.Now().Before(deadline) {
+		allMatched := true
+		sawNode := false
 		for _, n := range nodes {
 			if n == nil || n.node == nil || n.node.RawRaft() == nil {
 				continue
 			}
+			sawNode = true
 			cfg, err := n.node.GetConfiguration()
 			if err != nil {
-				continue
+				allMatched = false
+				break
 			}
 			last = cfg
-			if len(cfg.Servers) == want {
-				return cfg
+			if len(cfg.Servers) != want {
+				allMatched = false
+				break
 			}
+		}
+		if sawNode && allMatched {
+			return last
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("configuration did not reach %d servers: %+v", want, last)
+	t.Fatalf("configuration did not reach %d servers on every node: %+v", want, last)
 	return last
 }
 
@@ -170,9 +178,11 @@ func TestStatefulSetReplicasOnlyScaleDownAndRetainedPVCRejoin(t *testing.T) {
 			}
 			waitNodeConfiguration(t, nodes, 3, 20*time.Second)
 
-			// Direct 3->1 through the live desired source.
+			// Direct 3->1 through the live desired source. Removed servers stop
+			// receiving the committed configuration once the leader removes
+			// them, so only the desired node must observe the final set.
 			source.set(nodeID(0))
-			waitNodeConfiguration(t, nodes, 1, 40*time.Second)
+			waitNodeConfiguration(t, nodes[:1], 1, 40*time.Second)
 			if ids := sortedServerIDs(nodes[0]); len(ids) != 1 || ids[0] != nodeID(0) {
 				t.Fatalf("after scale-down servers = %v", ids)
 			}
@@ -238,7 +248,7 @@ func TestStatefulSetSelfSignedScaleDownAndRejoin(t *testing.T) {
 		}
 	}
 	source.set(nodeID(0))
-	waitNodeConfiguration(t, nodes, 1, 40*time.Second)
+	waitNodeConfiguration(t, nodes[:1], 1, 40*time.Second)
 	for _, n := range nodes[1:] {
 		_ = n.node.Close()
 		n.node = nil

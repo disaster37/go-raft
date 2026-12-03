@@ -330,6 +330,28 @@ func TestKeyringFromBootstrapCA(t *testing.T) {
 	if kr.Term != 1 || len(kr.Keys) != 1 || kr.ActiveKeyID != kr.Keys[0].ID {
 		t.Fatalf("keyring = %+v", kr)
 	}
+	same, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, mat, nil, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.ActiveKeyID != kr.ActiveKeyID {
+		t.Fatalf("same certificate produced different bootstrap IDs: %q != %q", same.ActiveKeyID, kr.ActiveKeyID)
+	}
+	otherCA, err := pki.NewMintingCA("other", "org", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCert, otherKey, err := otherCA.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: otherCert, CAKeyPEM: otherKey}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.ActiveKeyID == kr.ActiveKeyID {
+		t.Fatal("different certificates produced the same bootstrap ID")
+	}
 	if _, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, nil, nil, time.Now()); err == nil {
 		t.Fatal("expected nil material error")
 	}
