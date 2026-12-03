@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -329,8 +330,9 @@ func newCaptureLogger() (observ.Logger, *safeBuffer) {
 	return observ.NewLogrusAdapter(logger), buf
 }
 
-func newNodeMetrics() *observ.PrometheusMetrics {
-	return observ.NewPrometheusMetrics(prometheus.NewRegistry())
+func newNodeMetricsAndRegistry() (*observ.PrometheusMetrics, *prometheus.Registry) {
+	reg := prometheus.NewRegistry()
+	return observ.NewPrometheusMetrics(reg), reg
 }
 
 // newStoreCluster builds a SharedCA cluster backed by one fake keyring store.
@@ -377,7 +379,7 @@ func newStoreCluster(t *testing.T, count, startCount int, store *fakeKeyringStor
 		cfg.TLS.Validity = time.Hour
 		cfg.TLS.SafetyMargin = time.Minute
 		logger, logs := newCaptureLogger()
-		metrics := newNodeMetrics()
+		metrics, registry := newNodeMetricsAndRegistry()
 		opts := raft.NodeOptions{
 			CustomListener:    listeners[i],
 			Logger:            logger,
@@ -391,7 +393,7 @@ func newStoreCluster(t *testing.T, count, startCount int, store *fakeKeyringStor
 		if err != nil {
 			t.Fatalf("NewNode %d: %v", i, err)
 		}
-		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts, logs: logs, metrics: metrics}
+		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
 		if i < startCount {
 			if err := node.Start(ctx); err != nil {
 				t.Fatalf("Start %d: %v", i, err)
@@ -573,35 +575,52 @@ func assertConverged(t *testing.T, nodes []*testNode, desired []discovery.Peer, 
 		}
 	}
 
-	// Keyring identity and exact installed state agree everywhere.
-	var (
-		term        uint64
-		index       uint64
-		activeID    string
-		digest      string
-		haveKeyring bool
-	)
-	for _, n := range nodes {
-		manager := n.node.KeyringManager()
-		if manager == nil {
-			continue
+	// Keyring identity and exact installed state agree everywhere. A rolling
+	// rotation may still be settling, so allow the same timeout for all nodes
+	// to reach the same committed term/digest.
+	keyringDeadline := time.Now().Add(timeout)
+	var keyringFailure string
+	for {
+		var (
+			term        uint64
+			index       uint64
+			activeID    string
+			digest      string
+			haveKeyring bool
+		)
+		keyringFailure = ""
+		for _, n := range nodes {
+			manager := n.node.KeyringManager()
+			if manager == nil {
+				continue
+			}
+			kr := manager.CurrentKeyring()
+			if kr == nil {
+				keyringFailure = fmt.Sprintf("node %s has no installed keyring", n.node.NodeID())
+				break
+			}
+			installed := manager.InstalledDigest()
+			if manager.InstallError() != "" {
+				keyringFailure = fmt.Sprintf("node %s install error: %s", n.node.NodeID(), manager.InstallError())
+				break
+			}
+			if !haveKeyring {
+				haveKeyring = true
+				term, index, activeID, digest = kr.Term, kr.AppliedIndex, kr.ActiveKeyID, installed
+				continue
+			}
+			if kr.Term != term || kr.AppliedIndex != index || kr.ActiveKeyID != activeID || installed != digest {
+				keyringFailure = fmt.Sprintf("node %s keyring diverged: term=%d index=%d active=%s digest=%s", n.node.NodeID(), kr.Term, kr.AppliedIndex, kr.ActiveKeyID, installed)
+				break
+			}
 		}
-		kr := manager.CurrentKeyring()
-		if kr == nil {
-			t.Fatalf("node %s has no installed keyring", n.node.NodeID())
+		if keyringFailure == "" {
+			break
 		}
-		installed := manager.InstalledDigest()
-		if manager.InstallError() != "" {
-			t.Fatalf("node %s install error: %s", n.node.NodeID(), manager.InstallError())
+		if time.Now().After(keyringDeadline) {
+			t.Fatalf("cluster keyring did not converge: %s", keyringFailure)
 		}
-		if !haveKeyring {
-			haveKeyring = true
-			term, index, activeID, digest = kr.Term, kr.AppliedIndex, kr.ActiveKeyID, installed
-			continue
-		}
-		if kr.Term != term || kr.AppliedIndex != index || kr.ActiveKeyID != activeID || installed != digest {
-			t.Fatalf("node %s keyring diverged: term=%d index=%d active=%s digest=%s", n.node.NodeID(), kr.Term, kr.AppliedIndex, kr.ActiveKeyID, installed)
-		}
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	assertFullMeshTLS(t, nodes)
@@ -631,16 +650,67 @@ func assertFullMeshTLS(t *testing.T, nodes []*testNode) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dialer := &tls.Dialer{Config: source.node.TLSProvider().DialTLSConfig(host)}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			conn, err := dialer.DialContext(ctx, "tcp", target.addr)
-			cancel()
-			if err != nil {
-				t.Fatalf("fresh TLS exchange %s -> %s failed: %v", source.addr, target.addr, err)
+			var lastErr error
+			connected := false
+			for attempt := 0; attempt < 100; attempt++ {
+				// Rebuild the client config for every attempt: a rotation may
+				// swap the trust pool or self-signed pin between retries.
+				dialer := &tls.Dialer{Config: source.node.TLSProvider().DialTLSConfig(host)}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				conn, err := dialer.DialContext(ctx, "tcp", target.addr)
+				cancel()
+				if err == nil {
+					_ = conn.Close()
+					connected = true
+					break
+				}
+				lastErr = err
+				// A key swap intentionally disconnects existing transports;
+				// allow the fresh exchange a bounded retry window.
+				time.Sleep(50 * time.Millisecond)
 			}
-			_ = conn.Close()
+			if !connected {
+				srcKR := source.node.KeyringManager().CurrentKeyring()
+				dstKR := target.node.KeyringManager().CurrentKeyring()
+				t.Fatalf("fresh TLS exchange %s -> %s failed: %v\nsource keyring=%+v leaf=%s presentation=%s\ntarget keyring=%+v leaf=%s presentation=%s",
+					source.addr, target.addr, lastErr,
+					srcKR, leafIssuer(t, source), presentationIssuer(source),
+					dstKR, leafIssuer(t, target), presentationIssuer(target))
+			}
 		}
 	}
+}
+
+func leafIssuer(t *testing.T, n *testNode) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(n.dir, "tls", pki.LeafFileName))
+	if err != nil {
+		return fmt.Sprintf("leaf read error: %v", err)
+	}
+	pair, err := tls.X509KeyPair(raw, raw)
+	if err != nil {
+		return fmt.Sprintf("leaf parse error: %v", err)
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return fmt.Sprintf("cert parse error: %v", err)
+	}
+	return fmt.Sprintf("%s serial=%s notAfter=%s", cert.Issuer.CommonName, cert.SerialNumber, cert.NotAfter)
+}
+
+func presentationIssuer(n *testNode) string {
+	if n == nil || n.node == nil || n.node.TLSProvider() == nil {
+		return "none"
+	}
+	view := n.node.TLSProvider().CurrentKeyringView()
+	if view == nil || len(view.Presentation.Certificate) == 0 {
+		return "none"
+	}
+	cert, err := x509.ParseCertificate(view.Presentation.Certificate[0])
+	if err != nil {
+		return fmt.Sprintf("parse error: %v", err)
+	}
+	return fmt.Sprintf("%s serial=%s notAfter=%s", cert.Issuer.CommonName, cert.SerialNumber, cert.NotAfter)
 }
 
 func assertNoPersistentTLSErrors(t *testing.T, buffers map[string]*safeBuffer, forbidden ...string) {

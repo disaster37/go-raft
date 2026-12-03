@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -143,6 +144,86 @@ func TestPublishKeyringRecreatesMissingSecret(t *testing.T) {
 	loaded, loadedIdentity, err := provider.LoadKeyring(ctx)
 	if err != nil || loaded == nil || loaded.Term != 6 || loadedIdentity.ClusterID != "cluster" {
 		t.Fatalf("loaded = %+v identity=%+v err=%v", loaded, loadedIdentity, err)
+	}
+}
+
+// A v1.0-style synchronized Secret has ca.crt/ca.key and metadata but no
+// keyring.json. The provider must read it, expose the bootstrap material, and
+// upgrade the Secret in place without replacing the CA, generation, or
+// unrelated data. This is not automatic v1.0 migration: the documented
+// synchronized-Secret precondition still applies.
+func TestLegacySynchronizedSecretStartup(t *testing.T) {
+	ca, err := pki.NewMintingCA("raft-ca", "org", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := ca.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ca",
+			Namespace:   "ns",
+			Annotations: map[string]string{"keep": "me"},
+		},
+		Data: map[string][]byte{
+			secretKeyCACert:        certPEM,
+			secretKeyCAKey:         keyPEM,
+			secretKeyClusterID:     []byte("legacy-cluster"),
+			secretKeyBootstrapStat: []byte(bootstrapStateReady),
+			secretKeyGeneration:    []byte("7"),
+			"unrelated":            []byte("value"),
+		},
+	}
+	client := fake.NewSimpleClientset(secret)
+	provider := newStoreProvider(t, client, config.PKIModeSharedCA)
+	ctx := context.Background()
+
+	mat, err := provider.EnsureBootstrapMaterial(ctx)
+	if err != nil {
+		t.Fatalf("EnsureBootstrapMaterial: %v", err)
+	}
+	if !bytes.Equal(mat.CACertPEM, certPEM) || mat.ClusterID != "legacy-cluster" || mat.Generation != 7 {
+		t.Fatalf("legacy material = %+v", mat)
+	}
+	kr, identity, err := provider.LoadKeyring(ctx)
+	if err != nil {
+		t.Fatalf("LoadKeyring: %v", err)
+	}
+	if kr != nil {
+		t.Fatalf("legacy Secret unexpectedly exposed a keyring: %+v", kr)
+	}
+	if identity.ClusterID != "legacy-cluster" || identity.Generation != 7 {
+		t.Fatalf("legacy identity = %+v", identity)
+	}
+
+	seeded, err := keyring.KeyringFromBootstrapCA(config.PKIModeSharedCA, mat, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.PublishKeyring(ctx, seeded, identity); err != nil {
+		t.Fatalf("upgrade publication: %v", err)
+	}
+	updated, err := client.CoreV1().Secrets("ns").Get(ctx, "ca", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(updated.Data[secretKeyCACert], certPEM) {
+		t.Fatal("legacy startup replaced the CA certificate")
+	}
+	if string(updated.Data[secretKeyClusterID]) != "legacy-cluster" || string(updated.Data[secretKeyGeneration]) != "7" {
+		t.Fatalf("legacy identity changed: cluster=%q generation=%q", updated.Data[secretKeyClusterID], updated.Data[secretKeyGeneration])
+	}
+	if string(updated.Data["unrelated"]) != "value" || updated.Annotations["keep"] != "me" {
+		t.Fatal("legacy startup lost unrelated Secret fields")
+	}
+	if len(updated.Data[secretKeyKeyring]) == 0 {
+		t.Fatal("legacy startup did not persist the seeded keyring")
+	}
+	loaded, loadedIdentity, err := provider.LoadKeyring(ctx)
+	if err != nil || loaded == nil || loaded.Term != 1 || loadedIdentity.ClusterID != "legacy-cluster" {
+		t.Fatalf("upgraded load = %+v identity=%+v err=%v", loaded, loadedIdentity, err)
 	}
 }
 

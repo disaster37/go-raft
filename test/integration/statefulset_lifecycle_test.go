@@ -71,6 +71,18 @@ func (d *dynamicDesired) failWith(err error) {
 	d.mu.Unlock()
 }
 
+// setPeersAndFail changes the desired view and makes every subsequent read
+// fail in one critical section. The pending desired view must never become
+// visible without the accompanying API/DNS failure.
+func (d *dynamicDesired) setPeersAndFail(err error, peers ...discovery.Peer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.generation++
+	d.all = append([]discovery.Peer(nil), peers...)
+	d.peers = append([]discovery.Peer(nil), peers...)
+	d.fail = err
+}
+
 func (d *dynamicDesired) clearFailure() {
 	d.mu.Lock()
 	d.fail = nil

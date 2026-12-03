@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	hraft "github.com/hashicorp/raft"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/discovery"
+	"github.com/disaster37/go-raft/fsm"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/observ"
 	"github.com/disaster37/go-raft/pki"
@@ -569,6 +571,52 @@ func TestRecoveryRefreshDivergenceCannotBeClearedByOlderFSM(t *testing.T) {
 	}
 	if !n.keyringReady.Load() {
 		t.Fatal("matching Secret did not restore keyring readiness")
+	}
+}
+
+// A Secret older than the locally committed FSM keyring must not clear a
+// newer installation error or restore readiness. Only the retry loop may
+// reconcile the newer committed state.
+func TestRecoveryRefreshOlderSecretCannotClearNewerFSMError(t *testing.T) {
+	n, manager, store, initial := newRefreshTestNode(t)
+	divergent := initial.Clone()
+	divergent.Keys[0].KeyPEM = "different"
+	if _, err := manager.InstallTLSKeyring(divergent, keyring.InstallOptions{Source: "test"}); err == nil {
+		t.Fatal("expected equal-version divergence to record an error")
+	}
+	if manager.InstallError() == "" {
+		t.Fatal("missing manager install error")
+	}
+
+	// The FSM has already committed a newer ACTIVE_DUAL keyring while the
+	// Secret still serves an older STAGED view.
+	newer := nextSelfSignedKeyring(t, 3, 3)
+	envelope := fsm.NewEnvelopeFSM(fsm.NewMemoryKVFSM(nil), nil, nil, nil)
+	payload, err := json.Marshal(newer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := append([]byte{0xFF, 'R', 'S', 'Y', fsm.SysKindSetKeyring}, payload...)
+	if resp := envelope.Apply(&hraft.Log{Index: 3, Data: command}); resp != nil {
+		t.Fatalf("apply committed keyring: %v", resp)
+	}
+	n.fsm = envelope
+
+	older := nextSelfSignedKeyring(t, 2, 2)
+	store.mu.Lock()
+	store.kr = older.Clone()
+	store.mu.Unlock()
+	if err := n.refreshRecoveryKeyring(context.Background(), time.Second); err != nil {
+		t.Fatalf("refresh with older Secret: %v", err)
+	}
+	if manager.CurrentKeyring().Term != initial.Term {
+		t.Fatalf("older Secret replaced the provider: term=%d", manager.CurrentKeyring().Term)
+	}
+	if manager.InstallError() == "" {
+		t.Fatal("older Secret cleared the newer installation error")
+	}
+	if n.keyringReady.Load() {
+		t.Fatal("older Secret restored readiness")
 	}
 }
 

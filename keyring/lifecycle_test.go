@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -945,6 +946,47 @@ func TestPhasedRotatorStopsTransitionsWhileDraining(t *testing.T) {
 	}
 	if applier.kr.Term != 1 || len(applier.kr.Keys) != 1 {
 		t.Fatalf("rotation transitioned while draining: %+v", applier.kr)
+	}
+}
+
+// A post-prune snapshot failure must not roll back the committed STABLE
+// keyring or prevent settled publication. Snapshot errors are diagnostic.
+func TestPhasedRotatorSnapshotFailureDoesNotRollback(t *testing.T) {
+	applier := &fakeApplier{leader: true, kr: activeDualKeyringForTest(t, time.Now().UTC().Add(-2*time.Hour))}
+	gate := &recordingGate{allowed: true}
+	published := 0
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: 1000 * time.Hour,
+		CheckInterval:  time.Second,
+		Applier:        applier,
+		Gate:           gate,
+		AfterPrune: func(context.Context, *TLSKeyring) error {
+			published++
+			return nil
+		},
+		SnapshotNow: func() error { return errors.New("snapshot unavailable") },
+	})
+	before := applier.kr.Term
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if applier.kr.Term != before+1 || len(applier.kr.Keys) != 1 {
+		t.Fatalf("snapshot failure rolled back the committed prune: %+v", applier.kr)
+	}
+	if published != 1 {
+		t.Fatalf("settled publication count = %d", published)
+	}
+	// The next stable tick reconciles the settled digest and does not retry
+	// publication merely because the snapshot failed.
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("repeat stable tick: %v", err)
+	}
+	if published != 1 || applier.kr.Term != before+1 {
+		t.Fatalf("snapshot failure affected later reconciliation: publishes=%d term=%d", published, applier.kr.Term)
 	}
 }
 

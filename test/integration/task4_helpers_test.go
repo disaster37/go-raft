@@ -2,7 +2,10 @@ package integration
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	hraft "github.com/hashicorp/raft"
+	"github.com/prometheus/client_golang/prometheus"
 
 	raft "github.com/disaster37/go-raft"
 	"github.com/disaster37/go-raft/config"
@@ -328,17 +332,27 @@ func restartAndWait(t *testing.T, n *testNode, timeout time.Duration) {
 
 func transferLeadershipTo(t *testing.T, leader, target *testNode, targetID string) {
 	t.Helper()
-	if err := leader.node.RawRaft().LeadershipTransferToServer(hraft.ServerID(targetID), hraft.ServerAddress(target.addr)).Error(); err != nil {
-		t.Fatalf("transfer leadership to %s: %v", targetID, err)
-	}
 	deadline := time.Now().Add(20 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		if target.node != nil && target.node.IsLeader() {
+			return
+		}
+		// A key swap can close the transport under the transfer RPC. The
+		// transfer may still succeed, so retry until the target leads.
+		lastErr = leader.node.RawRaft().LeadershipTransferToServer(hraft.ServerID(targetID), hraft.ServerAddress(target.addr)).Error()
+		if lastErr == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	for time.Now().Before(deadline) {
 		if target.node != nil && target.node.IsLeader() {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("node %s did not become leader", targetID)
+	t.Fatalf("node %s did not become leader: %v", targetID, lastErr)
 }
 
 func forceSnapshot(t *testing.T, n *testNode) {
@@ -447,6 +461,124 @@ func setAllPhaseGates(gates []*phaseGate, denyStaged, denyActive bool) {
 func configContains(n *testNode, id string) bool {
 	_, ok := configIDs(n)[id]
 	return ok
+}
+
+// metricValue reads one gauge or counter sample from a per-node registry. A
+// metric that has never been set returns zero, which is what the readiness and
+// gate assertions expect after a failure.
+func metricValue(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+	metric:
+		for _, metric := range family.GetMetric() {
+			for key, want := range labels {
+				found := false
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == key && label.GetValue() == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					continue metric
+				}
+			}
+			if metric.GetGauge() != nil {
+				return metric.GetGauge().GetValue()
+			}
+			if metric.GetCounter() != nil {
+				return metric.GetCounter().GetValue()
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func waitMetric(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string, want float64, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if metricValue(t, reg, name, labels) == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("metric %s%v = %v, want %v", name, labels, metricValue(t, reg, name, labels), want)
+}
+
+func waitMetricGreater(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string, min float64, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if metricValue(t, reg, name, labels) > min {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("metric %s%v = %v, want > %v", name, labels, metricValue(t, reg, name, labels), min)
+}
+
+func waitForInstallError(t *testing.T, n *testNode, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if n != nil && n.node != nil && n.node.KeyringManager() != nil && n.node.KeyringManager().InstallError() != "" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("node %s did not report a keyring install error", n.addr)
+}
+
+// fingerprintTree hashes every regular file under dir. Item 10 asserts that a
+// desired-read failure cannot mutate or wipe the PVC while a shrink is pending.
+func fingerprintTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	root := filepath.Clean(dir)
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(raw)
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		out[rel] = hex.EncodeToString(sum[:])
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("fingerprint %s: %v", dir, err)
+	}
+	return out
+}
+
+func assertFingerprintEqual(t *testing.T, before, after map[string]string, label string) {
+	t.Helper()
+	if len(before) != len(after) {
+		t.Fatalf("%s changed file set: %d -> %d", label, len(before), len(after))
+	}
+	for name, digest := range before {
+		if after[name] != digest {
+			t.Fatalf("%s changed %s (%s -> %s)", label, name, digest, after[name])
+		}
+	}
 }
 
 func waitAnyControllerStopped(t *testing.T, controllers []*activeStopController, timeout time.Duration) {

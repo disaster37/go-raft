@@ -214,9 +214,20 @@ func (n *Node) resolveRecoverySource(ctx context.Context, hasState bool) error {
 			return selErr
 		}
 		n.preloadedKeyring = best
-		n.preloadSource = "secret"
-		if best != nil && cacheKR != nil && best.CompareVersion(cacheKR) == 0 {
-			n.preloadSource = "secret-cache"
+		switch {
+		case secretKR == nil && cacheKR != nil:
+			n.preloadSource = "cache"
+		case best != nil && secretKR != nil && best.CompareVersion(secretKR) == 0:
+			// Equal Secret/cache versions are indistinguishable; otherwise
+			// the Secret is the selected source.
+			n.preloadSource = "secret"
+			if cacheKR != nil && best.CompareVersion(cacheKR) == 0 {
+				n.preloadSource = "secret-cache"
+			}
+		case best != nil && cacheKR != nil && best.CompareVersion(cacheKR) == 0:
+			n.preloadSource = "cache"
+		default:
+			n.preloadSource = "secret"
 		}
 		n.bootstrapAuthorized = n.resumeBootstrapAllowed(identity, hasState)
 		return nil
@@ -328,6 +339,15 @@ func (n *Node) refreshRecoveryKeyring(ctx context.Context, timeout time.Duration
 	digest, err := kr.CanonicalDigest(n.clusterID)
 	if err != nil {
 		return err
+	}
+	// The FSM is the committed authority. A Secret older than the locally
+	// committed keyring must not install over it, and a retry of that older
+	// Secret must not clear a newer installation error or restore readiness.
+	// The retry loop reconciles the actual FSM state.
+	if n.fsm != nil {
+		if fsmKeyring := n.fsm.Keyring(); fsmKeyring != nil && kr.CompareVersion(fsmKeyring) < 0 {
+			return nil
+		}
 	}
 	current := n.keyringManager.CurrentKeyring()
 	if current != nil {
