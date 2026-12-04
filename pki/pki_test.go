@@ -1,9 +1,11 @@
 package pki
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"net"
@@ -140,6 +142,191 @@ func TestIssueOrReuseNodeCert(t *testing.T) {
 	}
 	if string(cert4) == string(cert5) {
 		t.Fatal("expected re-issue near expiry")
+	}
+}
+
+func leafOptionsForTest(dir string, ca *MintingCA, cn string, dns []string, ips []net.IP) LeafOptions {
+	return LeafOptions{
+		Dir:          dir,
+		Mode:         LeafModeSharedCA,
+		CA:           ca,
+		CommonName:   cn,
+		Organization: "org",
+		DNSNames:     dns,
+		IPAddrs:      ips,
+		Validity:     time.Hour,
+		SafetyMargin: time.Minute,
+	}
+}
+
+func writeFileForTest(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadOrIssueLeafRepairsTornLegacyPair(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := NewMintingCA("ca", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dns := []string{"node-0"}
+	ips := []net.IP{net.ParseIP("127.0.0.1")}
+	_, oldKey, err := ca.IssuePeerCertificate("node-0", "org", dns, ips, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCert, _, err := ca.IssuePeerCertificate("node-0", "org", dns, ips, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A crash between the legacy certificate and key writes leaves a new
+	// certificate next to an old key.
+	writeFileForTest(t, filepath.Join(dir, LegacyCertFileName), newCert)
+	writeFileForTest(t, filepath.Join(dir, LegacyKeyFileName), oldKey)
+
+	opts := leafOptionsForTest(dir, ca, "node-0", dns, ips)
+	material, err := LoadOrIssueLeaf(opts)
+	if err != nil {
+		t.Fatalf("LoadOrIssueLeaf: %v", err)
+	}
+	if _, err := tls.X509KeyPair(material.PEM, material.PEM); err != nil {
+		t.Fatalf("prepared leaf is not a valid pair: %v", err)
+	}
+	cert, err := ParsePEMCert(material.PEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ReusableNodeCert(cert, ca, "node-0", dns, ips, time.Minute, time.Now()) {
+		t.Fatal("prepared leaf does not validate against the selected CA")
+	}
+	if !material.NeedsWrite {
+		t.Fatal("expected a leaf cache write after migration")
+	}
+	if err := material.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, LeafFileName)); err != nil {
+		t.Fatalf("leaf.pem missing: %v", err)
+	}
+	for _, name := range []string{LegacyCertFileName, LegacyKeyFileName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("legacy %s was not removed: %v", name, err)
+		}
+	}
+
+	// A second load reuses the validated cache without rewriting it.
+	reused, err := LoadOrIssueLeaf(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused.NeedsWrite {
+		t.Fatal("valid leaf.pem was rewritten")
+	}
+	if !bytes.Equal(reused.PEM, material.PEM) {
+		t.Fatal("valid leaf.pem was not reused")
+	}
+}
+
+func TestLoadOrIssueLeafRepairsCorruptAndStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := NewMintingCA("ca", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := leafOptionsForTest(dir, ca, "node", nil, nil)
+
+	writeFileForTest(t, filepath.Join(dir, LeafFileName), []byte("not a certificate"))
+	material, err := LoadOrIssueLeaf(opts)
+	if err != nil {
+		t.Fatalf("corrupt leaf: %v", err)
+	}
+	if !material.NeedsWrite {
+		t.Fatal("corrupt leaf should be reissued")
+	}
+
+	certPEM, keyPEM, err := ca.IssuePeerCertificate("node", "org", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileForTest(t, filepath.Join(dir, LeafFileName), append(append([]byte(nil), certPEM...), keyPEM...))
+	// A safety margin larger than the remaining validity makes the cached
+	// leaf stale even though it is not yet expired.
+	staleOpts := opts
+	staleOpts.SafetyMargin = 2 * time.Hour
+	staleMaterial, err := LoadOrIssueLeaf(staleOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !staleMaterial.NeedsWrite {
+		t.Fatal("stale leaf should be reissued")
+	}
+}
+
+func TestLoadOrIssueLeafPreservesManualLegacyFiles(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := NewMintingCA("ca", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := ca.IssuePeerCertificate("node", "org", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileForTest(t, filepath.Join(dir, LegacyCertFileName), certPEM)
+	writeFileForTest(t, filepath.Join(dir, LegacyKeyFileName), keyPEM)
+	opts := leafOptionsForTest(dir, ca, "node", nil, nil)
+	opts.PreserveLegacy = true
+	material, err := LoadOrIssueLeaf(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if material.legacy {
+		t.Fatal("manual legacy files marked for removal")
+	}
+	if err := material.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{LegacyCertFileName, LegacyKeyFileName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("manual legacy %s removed: %v", name, err)
+		}
+	}
+}
+
+func TestIssueOrReuseNodeCertRejectsTornPair(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := NewMintingCA("ca", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dns := []string{"node-0"}
+	_, oldKey, err := ca.IssuePeerCertificate("node-0", "org", dns, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCert, _, err := ca.IssuePeerCertificate("node-0", "org", dns, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileForTest(t, filepath.Join(dir, LegacyCertFileName), newCert)
+	writeFileForTest(t, filepath.Join(dir, LegacyKeyFileName), oldKey)
+
+	certPEM, keyPEM, err := IssueOrReuseNodeCert(dir, ca, "node-0", "org", dns, nil, time.Hour, time.Minute)
+	if err != nil {
+		t.Fatalf("IssueOrReuseNodeCert: %v", err)
+	}
+	if bytes.Equal(keyPEM, oldKey) {
+		t.Fatal("torn legacy key was reused")
+	}
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		t.Fatalf("issued pair is invalid: %v", err)
+	}
+	cert, err := ParsePEMCert(certPEM)
+	if err != nil || !ReusableNodeCert(cert, ca, "node-0", dns, nil, time.Minute, time.Now()) {
+		t.Fatal("reissued certificate is invalid")
 	}
 }
 

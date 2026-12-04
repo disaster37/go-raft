@@ -100,7 +100,36 @@ func TestEnvelopeFSMSysAndUserCommands(t *testing.T) {
 	}
 }
 
-func TestEnvelopeFSMKeyringCallbackFailureKeepsPreviousState(t *testing.T) {
+func TestEnvelopeFSMKeyringAssignsExactLogIndex(t *testing.T) {
+	inner := NewMemoryKVFSM(nil)
+	var observed *keyring.TLSKeyring
+	env := NewEnvelopeFSM(inner, func(kr *keyring.TLSKeyring) error {
+		observed = kr.Clone()
+		return nil
+	}, nil, nil)
+	kr := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{{ID: "k", PKIMode: "shared-ca", CertPEM: []byte("c")}}, ActiveKeyID: "k", Term: 2}
+	raw, _ := json.Marshal(kr)
+	if resp := env.Apply(&hraft.Log{Index: 42, Data: append(append(append([]byte{}, sysPrefix...), SysKindSetKeyring), raw...)}); resp != nil {
+		t.Fatalf("apply: %v", resp)
+	}
+	if observed == nil || observed.AppliedIndex != 42 || observed.Keys[0].AppliedIndex != 42 {
+		t.Fatalf("callback saw %+v", observed)
+	}
+	if got := env.Keyring(); got.AppliedIndex != 42 || got.Keys[0].AppliedIndex != 42 {
+		t.Fatalf("stored %+v", got)
+	}
+	// Legacy nonzero indexes are preserved.
+	legacy := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{{ID: "l", PKIMode: "shared-ca", CertPEM: []byte("c"), AppliedIndex: 7}}, ActiveKeyID: "l", Term: 3, AppliedIndex: 9}
+	raw, _ = json.Marshal(legacy)
+	if resp := env.Apply(&hraft.Log{Index: 50, Data: append(append(append([]byte{}, sysPrefix...), SysKindSetKeyring), raw...)}); resp != nil {
+		t.Fatalf("legacy apply: %v", resp)
+	}
+	if got := env.Keyring(); got.AppliedIndex != 9 || got.Keys[0].AppliedIndex != 7 {
+		t.Fatalf("legacy indexes overwritten: %+v", got)
+	}
+}
+
+func TestEnvelopeFSMKeyringCallbackFailureStoresStateForRetry(t *testing.T) {
 	inner := NewMemoryKVFSM(nil)
 	fail := false
 	env := NewEnvelopeFSM(inner, func(*keyring.TLSKeyring) error {
@@ -124,8 +153,8 @@ func TestEnvelopeFSMKeyringCallbackFailureKeepsPreviousState(t *testing.T) {
 		t.Fatal("expected callback error")
 	}
 	got := env.Keyring()
-	if got == nil || got.Term != 1 || got.ActiveKeyID != "k1" {
-		t.Fatalf("keyring mutated after failed callback: %+v", got)
+	if got == nil || got.Term != 2 || got.ActiveKeyID != "k2" {
+		t.Fatalf("failed install state was not retained for retry: %+v", got)
 	}
 }
 

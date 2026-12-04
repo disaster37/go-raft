@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Lifecycle-completion changes proposed for the next minor release. No release
+date, tag, or version approval is implied.
+
 ### Added
 
 - Framework-agnostic `httpext.Forwarder`, `NewForwardHTTPClient`,
@@ -17,6 +20,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   `storage.at_rest_key`.
 - `observ.NewStdlibAdapter` for standard library `log.Logger` consumers.
 - `config.PeerConfig.NonVoter` propagation through discovery.
+- Additive flat adapter fields for `PKIMode`, `CAValidity`, safety margin,
+  keyring rotation enable/period/check interval, reload interval, termination
+  grace, snapshot/transport, and related settings. An empty adapter `PKIMode`
+  keeps `shared-ca` for existing installs; nil rotation/batch overrides keep
+  the enabled defaults.
+- Public migration/recovery runbook covering v1.0 preconditions, SharedCA-first
+  upgrade, retained/empty PVC behavior, claimed-Secret recovery, no automatic
+  cluster replacement, and settled-SharedCA-only rollback.
+- Deterministic opaque bootstrap key IDs derived from the bootstrap CA
+  certificate; rotated keys keep random IDs.
 
 ### Fixed
 
@@ -31,6 +44,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   counts leader changes; `PrometheusMetrics` reuses existing collectors.
 - `dagger/main.go` `Docs` returns the generated file and `Coverage` enforces
   per-package thresholds.
+- A node restarting between STAGED commit and Secret publication now converges
+  from the exact committed state without a second restart, and settled
+  publication retries across failures and leader changes.
+- An older Secret/FSM retry can no longer clear a newer keyring installation
+  error or restore readiness on stale trust.
+- Torn or stale `leaf.pem`/legacy leaf pairs self-repair instead of wedging
+  startup.
 
 ### Changed
 
@@ -38,6 +58,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `PerformanceMultiplier` accepts values below `1.0` (floored at 5ms) so tests
   run quickly; `NewInmemNode` uses a unique temporary directory and cleans it
   up on `Close`.
+- TLS keyring rotation is documented and enforced as a three-phase
+  STAGED/ACTIVE_DUAL/prune state machine with exact
+  `(Term, AppliedIndex, Digest)` installation gates and post-commit,
+  bounded/idempotent Secret publication. `MinFollowerAppliedIndex` is no longer
+  the installation proof.
+- `leaf.pem` is the atomically written derived SharedCA presentation-leaf
+  cache, revalidated and reissued on every startup; legacy
+  `node.crt`/`node.key` are migration-only input. The selected replicated
+  keyring remains the sole identity/version/trust authority.
+- Runtime Secret refresh installs only a newer, same-cluster/generation,
+  valid, non-draining committed cache hint and never advances Raft.
+- Shutdown drain is terminal until `Close`; readiness and metrics reflect
+  drain, close, and keyring install failures, and follower echo input is
+  bounded to 64 KiB with trailing-payload rejection.
+- Snapshots fail closed on keyring restore installation errors, and FSM
+  restore remains the process/pod retry boundary.
 
 ## [0.1.0] - 2026-11-05
 

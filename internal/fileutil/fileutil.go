@@ -81,5 +81,27 @@ func AtomicWriteFile0600(path string, data []byte) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("rename temp file: %w", err)
 	}
+	if err := SyncDir(dir); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SyncDir fsyncs a directory so a preceding rename is durable. Filesystems
+// that do not support directory fsync (or platforms without it) are treated as
+// best-effort.
+func SyncDir(dir string) error {
+	f, err := os.Open(dir) // #nosec G304 -- caller supplies a controlled directory
+	if err != nil {
+		return fmt.Errorf("open dir %s: %w", dir, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
+		// Some filesystems return EINVAL/ENOTSUP for directory sync.
+		if errors.Is(err, os.ErrInvalid) || errors.Is(err, os.ErrPermission) {
+			return nil
+		}
+		return fmt.Errorf("sync dir %s: %w", dir, err)
+	}
 	return nil
 }

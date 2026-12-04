@@ -42,6 +42,7 @@ type EnvelopeFSM struct {
 	onEcho    func(autopilot.EchoUpdate)
 	onRestore func(context.Context) error
 
+	applyMu sync.Mutex
 	mu      sync.RWMutex
 	keyring *keyring.TLSKeyring
 	echoes  map[string]autopilot.EchoUpdate
@@ -63,6 +64,8 @@ func NewEnvelopeFSM(inner hraft.FSM, onKeyring func(*keyring.TLSKeyring) error, 
 // Apply intercepts system commands and forwards everything else to inner.
 func (e *EnvelopeFSM) Apply(log *hraft.Log) interface{} {
 	if len(log.Data) >= len(sysPrefix)+1 && bytes.HasPrefix(log.Data, sysPrefix) {
+		e.applyMu.Lock()
+		defer e.applyMu.Unlock()
 		kind := log.Data[len(sysPrefix)]
 		payload := log.Data[len(sysPrefix)+1:]
 		switch kind {
@@ -71,15 +74,21 @@ func (e *EnvelopeFSM) Apply(log *hraft.Log) interface{} {
 			if err := json.Unmarshal(payload, &kr); err != nil {
 				return fmt.Errorf("decode keyring command: %w", err)
 			}
+			// Assign the exact log index before installing and storing so the
+			// installed acknowledgement and the durable FSM state agree.
+			kr.NormalizeIndexes(log.Index)
+			var installErr error
 			if e.onKeyring != nil {
 				if err := e.onKeyring(kr.Clone()); err != nil {
-					return fmt.Errorf("install keyring: %w", err)
+					installErr = fmt.Errorf("install keyring: %w", err)
 				}
 			}
+			// Store the replicated state even when the local durable install
+			// failed so readiness can turn false and installation can retry.
 			e.mu.Lock()
 			e.keyring = kr.Clone()
 			e.mu.Unlock()
-			return nil
+			return installErr
 		case SysKindFollowerEcho:
 			var echo autopilot.EchoUpdate
 			if err := json.Unmarshal(payload, &echo); err != nil {
@@ -101,6 +110,8 @@ func (e *EnvelopeFSM) Apply(log *hraft.Log) interface{} {
 
 // Snapshot returns a framed snapshot containing system state and inner state.
 func (e *EnvelopeFSM) Snapshot() (hraft.FSMSnapshot, error) {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	innerSnap, err := e.inner.Snapshot()
 	if err != nil {
 		return nil, fmt.Errorf("inner snapshot: %w", err)
@@ -117,9 +128,13 @@ func (e *EnvelopeFSM) Snapshot() (hraft.FSMSnapshot, error) {
 // Restore restores a framed snapshot, or passes a legacy snapshot through to
 // the inner FSM.
 func (e *EnvelopeFSM) Restore(rc io.ReadCloser) error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	br := bufio.NewReader(rc)
 	magic, err := br.Peek(len(snapshotMagic))
-	if err == nil && bytes.Equal(magic, snapshotMagic) {
+	hasHeader := err == nil && bytes.Equal(magic, snapshotMagic)
+	var header snapshotHeader
+	if hasHeader {
 		if _, err := br.Discard(len(snapshotMagic)); err != nil {
 			return fmt.Errorf("discard snapshot magic: %w", err)
 		}
@@ -135,10 +150,16 @@ func (e *EnvelopeFSM) Restore(rc io.ReadCloser) error {
 		if _, err := io.ReadFull(br, headerBuf); err != nil {
 			return fmt.Errorf("read snapshot header: %w", err)
 		}
-		var header snapshotHeader
 		if err := json.Unmarshal(headerBuf, &header); err != nil {
 			return fmt.Errorf("decode snapshot header: %w", err)
 		}
+	}
+	// Restore the inner FSM first so a failed inner restore cannot leave the
+	// TLS provider switched to keyring state that the FSM does not match.
+	if err := e.inner.Restore(&readCloser{Reader: br, Closer: rc}); err != nil {
+		return fmt.Errorf("inner restore: %w", err)
+	}
+	if hasHeader {
 		if header.Keyring != nil && e.onKeyring != nil {
 			if err := e.onKeyring(header.Keyring.Clone()); err != nil {
 				return fmt.Errorf("install restored keyring: %w", err)
@@ -151,9 +172,6 @@ func (e *EnvelopeFSM) Restore(rc io.ReadCloser) error {
 			e.echoes = map[string]autopilot.EchoUpdate{}
 		}
 		e.mu.Unlock()
-	}
-	if err := e.inner.Restore(&readCloser{Reader: br, Closer: rc}); err != nil {
-		return fmt.Errorf("inner restore: %w", err)
 	}
 	if e.onRestore != nil {
 		if err := e.onRestore(context.Background()); err != nil {

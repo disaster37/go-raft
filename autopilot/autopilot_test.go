@@ -109,7 +109,11 @@ func TestAutopilotRemoveDeadServersRespectsMinQuorumAndStabilization(t *testing.
 		MinQuorum:                      2,
 		StabilizationTime:              time.Hour,
 	}, r, "local", r.LeaderCh(), nil, nil)
-	a.RecordEcho(EchoUpdate{NodeID: "dead", AppliedIndex: 1, Timestamp: time.Now().Add(-time.Hour)})
+	a.RecordEcho(EchoUpdate{NodeID: "dead", AppliedIndex: 1})
+	// Freshness is based on local receive time, not follower clocks.
+	a.mu.Lock()
+	a.followers["dead"].LastHeartbeat = time.Now().Add(-time.Hour)
+	a.mu.Unlock()
 	if len(a.DeadServers()) != 1 {
 		t.Fatalf("dead = %v", a.DeadServers())
 	}

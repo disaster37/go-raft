@@ -196,6 +196,8 @@ func (f *fakeApplier) ApplyKeyring(_ context.Context, kr *TLSKeyring) (uint64, e
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied++
+	// Emulate EnvelopeFSM assigning the exact log index.
+	kr.NormalizeIndexes(f.applied)
 	f.kr = kr.Clone()
 	return f.applied, nil
 }
@@ -236,15 +238,11 @@ func TestPhasedRotatorPhase1AndPhase2(t *testing.T) {
 	if kr.Term != 2 || len(kr.Keys) != 2 {
 		t.Fatalf("staged keyring = %+v", kr)
 	}
-	// Complete Phase 1 Write 2 on the next tick.
-	if _, err := rotator.RotateOnce(context.Background()); err != nil {
-		t.Fatalf("complete phase 1: %v", err)
-	}
 	kr = applier.kr
 	if kr.AppliedIndex == 0 || kr.Keys[1].AppliedIndex == 0 {
-		t.Fatalf("phase 1 not committed: %+v", kr)
+		t.Fatalf("staged keyring has no exact index: %+v", kr)
 	}
-	// Lagging follower blocks activation.
+	// Lagging follower blocks ACTIVE_DUAL.
 	applier.minIndex = kr.AppliedIndex - 1
 	activated, err := rotator.CheckCommitted(context.Background())
 	if err != nil || activated {
@@ -256,8 +254,18 @@ func TestPhasedRotatorPhase1AndPhase2(t *testing.T) {
 		t.Fatalf("activated=%v err=%v", activated, err)
 	}
 	kr = applier.kr
-	if kr.Term != 3 || len(kr.Keys) != 1 || kr.ActiveKeyID != kr.Keys[0].ID {
-		t.Fatalf("activated keyring = %+v", kr)
+	if kr.Phase() != PhaseActiveDual || kr.Term != 3 || len(kr.Keys) != 2 {
+		t.Fatalf("active-dual keyring = %+v", kr)
+	}
+	// Pruning requires every member to install ACTIVE_DUAL.
+	applier.minIndex = kr.AppliedIndex
+	activated, err = rotator.CheckCommitted(context.Background())
+	if err != nil || !activated {
+		t.Fatalf("pruned=%v err=%v", activated, err)
+	}
+	kr = applier.kr
+	if kr.Term != 4 || len(kr.Keys) != 1 || kr.ActiveKeyID != kr.Keys[0].ID {
+		t.Fatalf("settled keyring = %+v", kr)
 	}
 }
 
@@ -271,9 +279,10 @@ func TestPhasedRotatorRecoversInterruptedWrite2(t *testing.T) {
 		t.Fatal(err)
 	}
 	applier := &fakeApplier{
-		leader:  true,
-		applied: 10,
-		kr:      &TLSKeyring{Keys: []*TLSKey{key1, key2}, ActiveKeyID: key1.ID, Term: 2},
+		leader:   true,
+		applied:  10,
+		minIndex: 10,
+		kr:       &TLSKeyring{Keys: []*TLSKey{key1, key2}, ActiveKeyID: key1.ID, Term: 2, AppliedIndex: 10},
 	}
 	rotator := NewPhasedRotator(RotatorConfig{
 		PKIMode:        config.PKIModeSharedCA,
@@ -286,7 +295,7 @@ func TestPhasedRotatorRecoversInterruptedWrite2(t *testing.T) {
 	if _, err := rotator.RotateOnce(context.Background()); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
-	if applier.kr.AppliedIndex != 10 || applier.kr.Keys[1].AppliedIndex != 10 {
+	if applier.kr.Phase() != PhaseActiveDual || applier.kr.ActiveKeyID != key2.ID {
 		t.Fatalf("keyring = %+v", applier.kr)
 	}
 }
@@ -320,6 +329,28 @@ func TestKeyringFromBootstrapCA(t *testing.T) {
 	}
 	if kr.Term != 1 || len(kr.Keys) != 1 || kr.ActiveKeyID != kr.Keys[0].ID {
 		t.Fatalf("keyring = %+v", kr)
+	}
+	same, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, mat, nil, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.ActiveKeyID != kr.ActiveKeyID {
+		t.Fatalf("same certificate produced different bootstrap IDs: %q != %q", same.ActiveKeyID, kr.ActiveKeyID)
+	}
+	otherCA, err := pki.NewMintingCA("other", "org", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCert, otherKey, err := otherCA.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: otherCert, CAKeyPEM: otherKey}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.ActiveKeyID == kr.ActiveKeyID {
+		t.Fatal("different certificates produced the same bootstrap ID")
 	}
 	if _, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, nil, nil, time.Now()); err == nil {
 		t.Fatal("expected nil material error")
@@ -526,15 +557,15 @@ func TestManagerLeavesForBranches(t *testing.T) {
 	provider := transport.NewDynamicTLSProvider(emptyLeaf(), nil, nil, true)
 	manager, _ := NewManager(ManagerConfig{Dir: t.TempDir(), PKIMode: config.PKIModeSharedCA, TLSProvider: provider})
 	kr := &TLSKeyring{Keys: []*TLSKey{{ID: "k", PKIMode: "shared-ca", CertPEM: []byte("bad")}}, ActiveKeyID: "k", Term: 1}
-	if _, _, err := manager.leavesFor(kr, kr.Keys[0]); err == nil {
+	if _, err := manager.leavesFor(kr, kr.Keys[0]); err == nil {
 		t.Fatal("expected empty key error")
 	}
 	kr = &TLSKeyring{Keys: []*TLSKey{{ID: "k", PKIMode: "self-signed", CertPEM: []byte("bad"), KeyPEM: "bad"}}, ActiveKeyID: "k", Term: 1}
-	if _, _, err := manager.leavesFor(kr, kr.Keys[0]); err == nil {
+	if _, err := manager.leavesFor(kr, kr.Keys[0]); err == nil {
 		t.Fatal("expected self-signed error")
 	}
 	kr = &TLSKeyring{Keys: []*TLSKey{{ID: "k", PKIMode: "bad", CertPEM: []byte("bad")}}, ActiveKeyID: "k", Term: 1}
-	if _, _, err := manager.leavesFor(kr, kr.Keys[0]); err == nil {
+	if _, err := manager.leavesFor(kr, kr.Keys[0]); err == nil {
 		t.Fatal("expected unsupported mode error")
 	}
 }
@@ -633,7 +664,7 @@ func TestManagerLeavesForSelfSignedActiveSecond(t *testing.T) {
 	k1, _ := GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "a", "org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour, nil, time.Now())
 	k2, _ := GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "b", "org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour, nil, time.Now())
 	kr := &TLSKeyring{Keys: []*TLSKey{k1, k2}, ActiveKeyID: k2.ID, Term: 1}
-	if _, all, err := manager.leavesFor(kr, k2); err != nil || len(all) != 2 {
+	if all, err := manager.leavesFor(kr, k2); err != nil || len(all) != 2 {
 		t.Fatalf("leaves = %d err=%v", len(all), err)
 	}
 }
@@ -711,24 +742,19 @@ func TestGenerateTLSKeyInjectedErrors(t *testing.T) {
 }
 
 func TestKeyringFromBootstrapCAInjectedErrors(t *testing.T) {
-	origParse, origID := parsePEMCert, newKeyID
-	t.Cleanup(func() { parsePEMCert, newKeyID = origParse, origID })
+	origParse := parsePEMCert
+	t.Cleanup(func() { parsePEMCert = origParse })
 	ca, _ := pki.NewMintingCA("ca", "org", time.Hour)
 	certPEM, keyPEM, _ := ca.EncodePEM()
 	parsePEMCert = func([]byte) (*x509.Certificate, error) { return nil, errors.New("parse") }
 	if _, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: certPEM, CAKeyPEM: keyPEM}, nil, time.Now()); err == nil {
 		t.Fatal("expected parse error")
 	}
-	parsePEMCert = origParse
-	newKeyID = func() (string, error) { return "", errors.New("id") }
-	if _, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: certPEM, CAKeyPEM: keyPEM}, nil, time.Now()); err == nil {
-		t.Fatal("expected key id error")
-	}
 }
 
 func TestManagerInjectedErrors(t *testing.T) {
-	origCA, origIssue, origPair := newMintingCAFromPEM, issueOrReuseNodeCert, x509KeyPair
-	t.Cleanup(func() { newMintingCAFromPEM, issueOrReuseNodeCert, x509KeyPair = origCA, origIssue, origPair })
+	origCA, origLeaf, origPair := newMintingCAFromPEM, loadOrIssueLeaf, x509KeyPair
+	t.Cleanup(func() { newMintingCAFromPEM, loadOrIssueLeaf, x509KeyPair = origCA, origLeaf, origPair })
 	provider := transport.NewDynamicTLSProvider(emptyLeaf(), nil, nil, true)
 	manager, _ := NewManager(ManagerConfig{Dir: t.TempDir(), PKIMode: config.PKIModeSharedCA, TLSProvider: provider})
 	key, _ := GenerateTLSKeyWithGoca(config.PKIModeSharedCA, "ca", "org", nil, nil, time.Hour, nil, time.Now())
@@ -738,15 +764,16 @@ func TestManagerInjectedErrors(t *testing.T) {
 		t.Fatal("expected CA load error")
 	}
 	newMintingCAFromPEM = origCA
-	issueOrReuseNodeCert = func(string, *pki.MintingCA, string, string, []string, []net.IP, time.Duration, time.Duration) ([]byte, []byte, error) {
-		return nil, nil, errors.New("issue")
+	loadOrIssueLeaf = func(pki.LeafOptions) (*pki.LeafMaterial, error) {
+		return nil, errors.New("issue")
 	}
 	if err := manager.SetTLSKeyring(kr); err == nil {
 		t.Fatal("expected issue error")
 	}
-	issueOrReuseNodeCert = origIssue
+	loadOrIssueLeaf = origLeaf
+	selfSigned, _ := GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "self", "org", nil, nil, time.Hour, nil, time.Now())
 	x509KeyPair = func([]byte, []byte) (tls.Certificate, error) { return tls.Certificate{}, errors.New("pair") }
-	if err := manager.SetTLSKeyring(kr); err == nil {
+	if err := manager.SetTLSKeyring(&TLSKeyring{Keys: []*TLSKey{selfSigned}, ActiveKeyID: selfSigned.ID, Term: 1}); err == nil {
 		t.Fatal("expected key pair error")
 	}
 }
@@ -757,7 +784,7 @@ func TestNewManagerDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manager.cfg.PKIMode != config.PKIModeSharedCA || manager.cfg.LeafValidity == 0 || manager.cfg.SafetyMargin == 0 {
+	if manager.cfg.PKIMode != config.PKIModeSelfSigned || manager.cfg.LeafValidity == 0 || manager.cfg.SafetyMargin == 0 {
 		t.Fatalf("defaults = %+v", manager.cfg)
 	}
 }

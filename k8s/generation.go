@@ -12,12 +12,16 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/disaster37/go-raft/internal/fileutil"
+	"github.com/disaster37/go-raft/storage"
 )
 
 const (
 	generationKey       = "generation"
 	localGenerationFile = "generation"
 )
+
+// ErrGenerationMissing indicates the Secret or generation key is absent.
+var ErrGenerationMissing = storage.ErrGenerationMissing
 
 // GenerationStore reads and bumps the cluster generation stored in the CA
 // Secret.
@@ -33,24 +37,36 @@ func NewGenerationStore(client kubernetes.Interface, namespace, secretName strin
 }
 
 // ReadClusterGeneration returns the cluster generation. The second result is
-// false when the Secret or key is absent.
+// false when the Secret or key is absent or unparsable. Prefer the error-aware
+// ReadClusterGenerationE for recovery decisions.
 func (g *GenerationStore) ReadClusterGeneration(ctx context.Context) (uint64, bool) {
-	if g == nil || g.client == nil {
-		return 0, false
-	}
-	secret, err := g.client.CoreV1().Secrets(g.namespace).Get(ctx, g.secret, metav1.GetOptions{})
-	if err != nil {
-		return 0, false
-	}
-	raw, ok := secret.Data[generationKey]
-	if !ok {
-		return 0, false
-	}
-	gen, err := strconv.ParseUint(string(raw), 10, 64)
+	gen, err := g.ReadClusterGenerationE(ctx)
 	if err != nil {
 		return 0, false
 	}
 	return gen, true
+}
+
+// ReadClusterGenerationE returns the cluster generation, distinguishing a
+// missing Secret/key (apierrors.IsNotFound and ErrGenerationMissing) from API
+// and parse errors.
+func (g *GenerationStore) ReadClusterGenerationE(ctx context.Context) (uint64, error) {
+	if g == nil || g.client == nil {
+		return 0, fmt.Errorf("generation store unavailable")
+	}
+	secret, err := g.client.CoreV1().Secrets(g.namespace).Get(ctx, g.secret, metav1.GetOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("read generation secret: %w", err)
+	}
+	raw, ok := secret.Data[generationKey]
+	if !ok {
+		return 0, ErrGenerationMissing
+	}
+	gen, err := strconv.ParseUint(string(raw), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse cluster generation: %w", err)
+	}
+	return gen, nil
 }
 
 // BumpClusterGeneration increments the cluster generation and returns it.
@@ -103,5 +119,5 @@ func ReadLocalGeneration(dir string) (uint64, bool) {
 
 // WriteLocalGeneration records the synchronized generation on disk.
 func WriteLocalGeneration(dir string, gen uint64) error {
-	return fileutil.WriteFile0600(filepath.Join(dir, localGenerationFile), []byte(strconv.FormatUint(gen, 10)))
+	return fileutil.AtomicWriteFile0600(filepath.Join(dir, localGenerationFile), []byte(strconv.FormatUint(gen, 10)))
 }

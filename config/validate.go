@@ -3,8 +3,38 @@ package config
 import (
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 )
+
+// ValidateRaw enforces invariants that must be checked before defaults can
+// mask an invalid configuration (notably replicas==0 becoming 1).
+func ValidateRaw(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	if cfg.Discovery.Replicas == 0 {
+		return fmt.Errorf("discovery.replicas must be >= 1, got 0")
+	}
+	if cfg.Discovery.Replicas < 0 {
+		return fmt.Errorf("discovery.replicas must be >= 1, got %d", cfg.Discovery.Replicas)
+	}
+	if cfg.AdvertiseAddr != "" && isWildcardAddr(cfg.AdvertiseAddr) {
+		return fmt.Errorf("advertise_addr %q is a wildcard address", cfg.AdvertiseAddr)
+	}
+	if hasStaticDiscovery(cfg) && hasDNSDiscovery(cfg) {
+		return fmt.Errorf("discovery configuration is ambiguous: static peers and statefulset DNS are both configured")
+	}
+	if cfg.Discovery.RaftPort != 0 {
+		if p := bindPort(cfg.BindAddr); p != 0 && p != cfg.Discovery.RaftPort {
+			return fmt.Errorf("discovery.raft_port %d conflicts with bind_addr port %d", cfg.Discovery.RaftPort, p)
+		}
+		if cfg.Discovery.RaftPort < 1 || cfg.Discovery.RaftPort > 65535 {
+			return fmt.Errorf("discovery.raft_port %d is out of range", cfg.Discovery.RaftPort)
+		}
+	}
+	return nil
+}
 
 // Validate enforces the configuration invariants. hasK8sClient reports
 // whether a Kubernetes clientset is available for Secret-based CA bootstrap.
@@ -14,6 +44,12 @@ func Validate(cfg *Config, hasK8sClient bool) error {
 	}
 	if cfg.Discovery.Replicas < 1 {
 		return fmt.Errorf("discovery.replicas must be >= 1, got %d", cfg.Discovery.Replicas)
+	}
+	if cfg.AdvertiseAddr != "" && isWildcardAddr(cfg.AdvertiseAddr) {
+		return fmt.Errorf("advertise_addr %q is a wildcard address", cfg.AdvertiseAddr)
+	}
+	if hasStaticDiscovery(cfg) && hasDNSDiscovery(cfg) {
+		return fmt.Errorf("discovery configuration is ambiguous: static peers and statefulset DNS are both configured")
 	}
 	if cfg.PerformanceMultiplier < 0 {
 		return fmt.Errorf("performance_multiplier must be >= 0, got %f", cfg.PerformanceMultiplier)
@@ -66,6 +102,31 @@ func Validate(cfg *Config, hasK8sClient bool) error {
 
 func isMultiNode(cfg *Config) bool {
 	return cfg.Discovery.Replicas > 1 || len(cfg.Discovery.Peers) > 1 || len(cfg.Discovery.LegacyPeers) > 1
+}
+
+func hasStaticDiscovery(cfg *Config) bool {
+	return len(cfg.Discovery.Peers) > 0 || len(cfg.Discovery.LegacyPeers) > 0
+}
+
+func hasDNSDiscovery(cfg *Config) bool {
+	return cfg.Discovery.StatefulSetName != "" || cfg.Discovery.HeadlessService != "" || cfg.Discovery.Namespace != ""
+}
+
+func isWildcardAddr(addr string) bool {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	return host == "" || host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
+func bindPort(bindAddr string) int {
+	if _, portStr, err := net.SplitHostPort(bindAddr); err == nil {
+		if p, convErr := strconv.Atoi(portStr); convErr == nil {
+			return p
+		}
+	}
+	return 0
 }
 
 func isUnroutable(addr string) bool {

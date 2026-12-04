@@ -24,14 +24,33 @@ type FollowerState struct {
 	LastHeartbeat     time.Time
 	Healthy           bool
 	IsDead            bool
+
+	// Installed* describe the follower's durably installed TLS keyring. They
+	// are populated from the optional EchoUpdate fields and are the only
+	// valid transition-gate acknowledgement.
+	InstalledTerm       uint64
+	InstalledLogIndex   uint64
+	InstalledDigest     string
+	PresentationKeyID   string
+	KeyringInstallError string
+	Incarnation         uint64
 }
 
-// EchoUpdate is a follower's periodic applied-index report.
+// EchoUpdate is a follower's periodic applied-index report. The installed
+// keyring fields are additive; older peers simply omit them and therefore
+// cannot satisfy a rotation gate.
 type EchoUpdate struct {
 	NodeID       string    `json:"node_id"`
 	AppliedIndex uint64    `json:"applied_index"`
 	Term         uint64    `json:"term"`
 	Timestamp    time.Time `json:"timestamp"`
+
+	InstalledTerm       uint64 `json:"installed_term,omitempty"`
+	InstalledLogIndex   uint64 `json:"installed_log_index,omitempty"`
+	InstalledDigest     string `json:"installed_digest,omitempty"`
+	PresentationKeyID   string `json:"presentation_key_id,omitempty"`
+	KeyringInstallError string `json:"keyring_install_error,omitempty"`
+	Incarnation         uint64 `json:"incarnation,omitempty"`
 }
 
 // Autopilot manages follower tracking and dead-server cleanup.
@@ -140,9 +159,15 @@ func (a *Autopilot) RecordEcho(u EchoUpdate) {
 	}
 	state.AppliedIndex = u.AppliedIndex
 	state.Term = u.Term
-	state.LastHeartbeat = u.Timestamp
-	if state.LastHeartbeat.IsZero() {
-		state.LastHeartbeat = a.now()
+	// Use local receive time; follower clocks are not trusted for freshness.
+	state.LastHeartbeat = a.now()
+	state.InstalledTerm = u.InstalledTerm
+	state.InstalledLogIndex = u.InstalledLogIndex
+	state.InstalledDigest = u.InstalledDigest
+	state.PresentationKeyID = u.PresentationKeyID
+	state.KeyringInstallError = u.KeyringInstallError
+	if u.Incarnation != 0 {
+		state.Incarnation = u.Incarnation
 	}
 	state.Healthy = true
 	state.IsDead = false
@@ -159,6 +184,28 @@ func (a *Autopilot) GetFollowerState(id hraft.ServerID) (*FollowerState, bool) {
 	}
 	copied := *state
 	return &copied, true
+}
+
+// InstalledState returns the last installed-state report from id.
+func (a *Autopilot) InstalledState(id string) (EchoUpdate, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	state, ok := a.followers[hraft.ServerID(id)]
+	if !ok {
+		return EchoUpdate{}, false
+	}
+	return EchoUpdate{
+		NodeID:              string(state.ID),
+		AppliedIndex:        state.AppliedIndex,
+		Term:                state.Term,
+		Timestamp:           state.LastHeartbeat,
+		InstalledTerm:       state.InstalledTerm,
+		InstalledLogIndex:   state.InstalledLogIndex,
+		InstalledDigest:     state.InstalledDigest,
+		PresentationKeyID:   state.PresentationKeyID,
+		KeyringInstallError: state.KeyringInstallError,
+		Incarnation:         state.Incarnation,
+	}, true
 }
 
 // GetAllFollowerStates returns copies of all follower states.

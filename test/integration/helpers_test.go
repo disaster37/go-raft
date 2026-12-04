@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	raft "github.com/disaster37/go-raft"
@@ -35,6 +36,9 @@ type testNode struct {
 	listener net.Listener
 	cfg      *config.Config
 	opts     raft.NodeOptions
+	logs     *safeBuffer
+	metrics  *observ.PrometheusMetrics
+	registry *prometheus.Registry
 }
 
 func discardLogger() observ.Logger {
@@ -100,6 +104,7 @@ func newTestClusterWithConfig(t *testing.T, count, startCount int, tlsEnabled, r
 		cfg.Autopilot.StabilizationTime = 100 * time.Millisecond
 		cfg.TLS.Enabled = tlsEnabled
 		cfg.AllowInsecureMultiNode = true
+		cfg.TLS.PKIMode = config.PKIModeSharedCA
 		cfg.TLS.AllowAutoCAMultiNode = true
 		cfg.TLS.CASecret = "test-ca"
 		cfg.TLS.KeyringRotationEnabled = rotation
@@ -108,7 +113,9 @@ func newTestClusterWithConfig(t *testing.T, count, startCount int, tlsEnabled, r
 		cfg.TLS.Validity = time.Hour
 		cfg.TLS.SafetyMargin = time.Minute
 
-		opts := raft.NodeOptions{CustomListener: listeners[i], Logger: discardLogger()}
+		logger, logs := newCaptureLogger()
+		metrics, registry := newNodeMetricsAndRegistry()
+		opts := raft.NodeOptions{CustomListener: listeners[i], Logger: logger, Metrics: metrics}
 		if tlsEnabled {
 			leafCert, leafKey, err := ca.IssuePeerCertificate(nodeID(i), "test-org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
 			if err != nil {
@@ -136,7 +143,7 @@ func newTestClusterWithConfig(t *testing.T, count, startCount int, tlsEnabled, r
 		if err != nil {
 			t.Fatalf("NewNode %d: %v", i, err)
 		}
-		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts}
+		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
 		if i < startCount {
 			if err := node.Start(ctx); err != nil {
 				t.Fatalf("Start %d: %v", i, err)
@@ -176,9 +183,20 @@ func startTestNode(t *testing.T, n *testNode) {
 
 func restartTestNode(t *testing.T, n *testNode) {
 	t.Helper()
-	ln, err := net.Listen("tcp", n.addr)
-	if err != nil {
-		t.Fatalf("rebind %s: %v", n.addr, err)
+	var (
+		ln  net.Listener
+		err error
+	)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ln, err = net.Listen("tcp", n.addr)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("rebind %s: %v", n.addr, err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	opts := n.opts
 	opts.CustomListener = ln
@@ -264,9 +282,12 @@ func newSelfSignedClusterWithConfig(t *testing.T, count int, wrap func(i int, ln
 		if wrap != nil {
 			ln = wrap(i, ln)
 		}
+		logger, logs := newCaptureLogger()
+		metrics, registry := newNodeMetricsAndRegistry()
 		opts := raft.NodeOptions{
 			CustomListener: ln,
-			Logger:         discardLogger(),
+			Logger:         logger,
+			Metrics:        metrics,
 			BootstrapProvider: &staticBootstrapProvider{mat: &pki.BootstrapMaterial{
 				CACertPEM:   sharedKey.CertPEM,
 				CAKeyPEM:    []byte(sharedKey.KeyPEM),
@@ -284,7 +305,7 @@ func newSelfSignedClusterWithConfig(t *testing.T, count int, wrap func(i int, ln
 		if err := node.Start(ctx); err != nil {
 			t.Fatalf("Start %d: %v", i, err)
 		}
-		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: ln, cfg: &cfg, opts: opts}
+		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: ln, cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
 	}
 	t.Cleanup(func() {
 		for _, n := range nodes {

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -78,8 +79,8 @@ func TestInternalNodeHelpers(t *testing.T) {
 	if err := n.writeLocalGeneration(0); err != nil {
 		t.Fatal(err)
 	}
-	if n.recoveryAuthorized(context.Background()) != true {
-		t.Fatal("nil authorizer should authorize")
+	if n.recoveryAuthorized(context.Background()) != false {
+		t.Fatal("nil authorizer must fail closed")
 	}
 	n.opts.ReplicaCountAuthorizer = internalAuthorizer{replicas: 1, ok: true}
 	if !n.recoveryAuthorized(context.Background()) {
@@ -143,7 +144,6 @@ func TestInternalSetupTLSAndKeyring(t *testing.T) {
 	if err != nil || seeded == nil {
 		t.Fatalf("seedKeyring = %+v err=%v", seeded, err)
 	}
-	n.ensureKeyring(context.Background())
 	if err := n.onKeyring(seeded); err != nil {
 		t.Fatalf("onKeyring: %v", err)
 	}
@@ -155,7 +155,6 @@ func TestInternalSetupTLSAndKeyring(t *testing.T) {
 	if err := n.onKeyring(term3); err != nil {
 		t.Fatalf("onKeyring term3: %v", err)
 	}
-	n.ensureKeyring(context.Background())
 	n.closeIdleConnections()
 	_ = n.Close()
 }
@@ -168,7 +167,7 @@ func TestInternalGenerationFencing(t *testing.T) {
 	cfg.Storage.Backend = config.StorageBackendInmem
 	cfg.Autopilot.Enabled = false
 	fencer := &internalFencer{}
-	n, err := NewNode(context.Background(), &cfg, NodeOptions{GenerationFencer: fencer})
+	n, err := NewNode(context.Background(), &cfg, NodeOptions{GenerationFencer: fencer, ReplicaCountAuthorizer: internalAuthorizer{replicas: 1, ok: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +255,7 @@ func TestInternalHandleEcho(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: nil}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -363,6 +362,36 @@ func TestInternalNilRaftMethods(t *testing.T) {
 	n.closeIdleConnections()
 }
 
+// waitForMemberAddress reconciles until id is committed at address. The
+// background join loop reconciles concurrently, so a single call may observe
+// the member as already removed (re-adding it) instead of reporting an update.
+func waitForMemberAddress(t *testing.T, n *Node, desired []discovery.Peer, id, address string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, _, _, err := n.ReconcileMembership(desired, time.Second); err != nil {
+			t.Fatalf("update reconcile: %v", err)
+		}
+		cfg, err := n.GetConfiguration()
+		if err != nil {
+			t.Fatalf("get configuration: %v", err)
+		}
+		for _, srv := range cfg.Servers {
+			if string(srv.ID) != id {
+				continue
+			}
+			if string(srv.Address) == address {
+				return
+			}
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for %s at %s", id, address)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestInternalReconcileMembershipBranches(t *testing.T) {
 	n := newInternalNode(t)
 	desired := []discovery.Peer{
@@ -374,13 +403,35 @@ func TestInternalReconcileMembershipBranches(t *testing.T) {
 		t.Fatalf("added = %v err=%v", added, err)
 	}
 	desired[1].Address = "127.0.0.1:2"
-	_, updated, _, err := n.ReconcileMembership(desired, time.Second)
-	if err != nil || len(updated) != 1 || updated[0] != "nv" {
-		t.Fatalf("updated = %v err=%v", updated, err)
+	waitForMemberAddress(t, n, desired, "nv", "127.0.0.1:2", 5*time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	removedAny := false
+	for time.Now().Before(deadline) {
+		_, _, removed, reconcileErr := n.ReconcileMembership([]discovery.Peer{{ID: n.nodeID, Address: n.advertise}}, time.Second)
+		if reconcileErr != nil {
+			t.Fatalf("remove reconcile: %v", reconcileErr)
+		}
+		if len(removed) == 1 && removed[0] == "nv" {
+			removedAny = true
+			break
+		}
+		cfg, cfgErr := n.GetConfiguration()
+		if cfgErr == nil {
+			present := false
+			for _, srv := range cfg.Servers {
+				if string(srv.ID) == "nv" {
+					present = true
+				}
+			}
+			if !present {
+				removedAny = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	_, _, removed, err := n.ReconcileMembership([]discovery.Peer{{ID: n.nodeID, Address: n.advertise}}, time.Second)
-	if err != nil || len(removed) != 1 || removed[0] != "nv" {
-		t.Fatalf("removed = %v err=%v", removed, err)
+	if !removedAny {
+		t.Fatal("nonvoter was not removed")
 	}
 	if !n.peerResolvable("127.0.0.1:1") {
 		t.Fatal("IP should be resolvable")
@@ -489,7 +540,8 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
 	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: ap}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
+	n.autopilotPtr.Store(ap)
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -501,6 +553,7 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(tlsConn).Encode(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
+		_ = tlsConn.Close()
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -510,6 +563,63 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("echo was not recorded")
+}
+
+func TestInternalHandleEchoRejectsOversizedAndTrailingPayloads(t *testing.T) {
+	ca, _ := pki.NewMintingCA("ca", "org", time.Hour)
+	certPEM, keyPEM, _ := ca.IssuePeerCertificate("node", "org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
+	leaf, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
+	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
+	n.autopilotPtr.Store(ap)
+
+	valid, err := json.Marshal(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized, err := json.Marshal(autopilot.EchoUpdate{NodeID: strings.Repeat("x", 70*1024), AppliedIndex: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"oversized", oversized},
+		{"trailing", append(append([]byte(nil), valid...), valid...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			defer client.Close()
+			done := make(chan struct{})
+			go func() {
+				n.handleEcho(server)
+				close(done)
+			}()
+			go func() {
+				_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+				tlsConn := tls.Client(client, provider.DialTLSConfig("127.0.0.1"))
+				if err := tlsConn.Handshake(); err != nil {
+					return
+				}
+				_, _ = tlsConn.Write(tc.payload)
+				_ = tlsConn.Close()
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("echo handler did not reject the payload")
+			}
+			if _, ok := ap.GetFollowerState("n1"); ok {
+				t.Fatal("rejected echo recorded follower state")
+			}
+		})
+	}
 }
 
 func TestInternalGenerationErrors(t *testing.T) {
@@ -660,7 +770,7 @@ func TestInternalReadGenerationParseError(t *testing.T) {
 	}
 }
 
-func TestInternalEnsureKeyringSeedsAndDrops(t *testing.T) {
+func TestInternalRotatorSeedsKeyring(t *testing.T) {
 	ln := freeListener(t)
 	addr := ln.Addr().String()
 	cfg := config.DefaultConfig()
@@ -699,15 +809,6 @@ func TestInternalEnsureKeyringSeedsAndDrops(t *testing.T) {
 	if err != nil || kr == nil || kr.Term != 1 {
 		t.Fatalf("keyring = %+v err=%v", kr, err)
 	}
-	term3 := kr.Clone()
-	term3.Term = 3
-	if _, err := n.ApplyKeyring(context.Background(), term3); err != nil {
-		t.Fatal(err)
-	}
-	n.ensureKeyring(context.Background())
-	if !n.bootstrapDropped.Load() {
-		t.Fatal("bootstrap trust was not dropped")
-	}
 	bad := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{{ID: "bad", PKIMode: "shared-ca", CertPEM: []byte("bad")}}, ActiveKeyID: "bad", Term: 4}
 	if err := n.onKeyring(bad); err == nil {
 		t.Fatal("expected manager error")
@@ -728,7 +829,7 @@ func TestInternalStartSingleNodeRecovery(t *testing.T) {
 		cfg.SingleNodeRecovery = singleNodeRecovery
 		cfg.Autopilot.Enabled = false
 		cfg.Join.Interval = time.Hour
-		n, err := NewNode(context.Background(), &cfg, NodeOptions{CustomListener: ln, GenerationFencer: fencer})
+		n, err := NewNode(context.Background(), &cfg, NodeOptions{CustomListener: ln, GenerationFencer: fencer, ReplicaCountAuthorizer: internalAuthorizer{replicas: 1, ok: true}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -752,6 +853,9 @@ func TestInternalStartSingleNodeRecovery(t *testing.T) {
 	defer n2.Close()
 	if fencer.bumps != 1 {
 		t.Fatalf("bumps = %d", fencer.bumps)
+	}
+	if n2.generation != fencer.gen {
+		t.Fatalf("node generation = %d, want the bumped cluster generation %d", n2.generation, fencer.gen)
 	}
 	if got, ok, _ := n2.KV().Get("b", "k"); !ok || string(got) != "v" {
 		t.Fatalf("recovered = %q ok=%v", got, ok)

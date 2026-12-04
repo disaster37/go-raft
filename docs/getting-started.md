@@ -29,7 +29,9 @@ default FSM is `fsm.MemoryKVFSM`; use `n.KV()` for reads and
 3. Set `TLS.Enabled=true` and the manual `CACertPath`, `CertPath`, and
    `KeyPath` for each node.
 4. Start all nodes. Only the first peer in the sorted list bootstraps; the
-   leader's join loop adds the rest.
+   leader's join loop adds the rest. This explicit-peer mode is static: it does
+   not follow a Kubernetes `spec.replicas` change. Use `NodeOptions.DesiredPeers`
+   for live StatefulSet membership.
 
 ```go
 cfg.Discovery.Peers = []config.PeerConfig{
@@ -72,7 +74,13 @@ n, err := raft.NewNode(ctx, &cfg, raft.NodeOptions{BootstrapProvider: provider})
 
 Ordinal 0 creates the Secret; other pods poll until it appears. Once the
 cluster is clean, the leader seeds the in-band keyring from the bootstrap CA
-and the phased rotator takes over.
+and the phased rotator takes over. The selected replicated keyring then becomes
+the sole trust authority; bootstrap material is not kept as a permanent trust
+root. `leaf.pem` is only a derived SharedCA cache and is revalidated on every
+startup.
+
+`CAValidity` is expressed in time but `goca` clamps the effective CA lifetime
+to 10 years; the example uses the effective value deliberately.
 
 ## 4. Custom FSM vs built-in KV
 

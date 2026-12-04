@@ -29,6 +29,10 @@ func (f *fakeFencer) BumpClusterGeneration(context.Context) (uint64, error) {
 	return f.gen, nil
 }
 
+type allowOneAuthorizer struct{}
+
+func (allowOneAuthorizer) Replicas(context.Context) (int32, bool) { return 1, true }
+
 func startNode(t *testing.T, dir, id string, peers []config.PeerConfig, singleNodeRecovery bool, fencer raft.GenerationFencer) *raft.Node {
 	t.Helper()
 	ln := testutil.FreeListener(t)
@@ -40,6 +44,9 @@ func startNode(t *testing.T, dir, id string, peers []config.PeerConfig, singleNo
 	cfg.AdvertiseAddr = addr
 	cfg.Discovery.Peers = peers
 	cfg.Discovery.Replicas = len(peers)
+	if cfg.Discovery.Replicas < 1 {
+		cfg.Discovery.Replicas = 1
+	}
 	cfg.AllowInsecureMultiNode = true
 	cfg.Storage.Backend = config.StorageBackendRaftBoltDB
 	cfg.SingleNodeRecovery = singleNodeRecovery
@@ -47,9 +54,10 @@ func startNode(t *testing.T, dir, id string, peers []config.PeerConfig, singleNo
 	cfg.Join.Interval = 100 * time.Millisecond
 	cfg.PerformanceMultiplier = 0.2
 	n, err := raft.NewNode(context.Background(), &cfg, raft.NodeOptions{
-		CustomListener:   ln,
-		GenerationFencer: fencer,
-		Logger:           discardLogger(),
+		CustomListener:         ln,
+		GenerationFencer:       fencer,
+		ReplicaCountAuthorizer: allowOneAuthorizer{},
+		Logger:                 discardLogger(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode %s: %v", id, err)

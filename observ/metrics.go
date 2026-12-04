@@ -24,25 +24,51 @@ type MetricsCollector interface {
 	IncKeyringRotations(status string)
 }
 
+// ExtendedMetricsCollector is the optional lifecycle metrics surface. It is
+// accessed via type assertions so existing external MetricsCollector
+// implementations remain source-compatible.
+type ExtendedMetricsCollector interface {
+	SetDesiredPeers(generation int64, replicas int)
+	ObserveMembershipTransition(action string, count int)
+	SetDrainMode(mode string, seconds float64)
+	SetInstalledKeyring(term, index uint64, digest string)
+	IncKeyringInstallFailures()
+	SetRotationPhase(phase string)
+	SetRotationGateBlockers(count int)
+	SetKeyringCacheSource(source string)
+	IncCleanRejoins()
+	SetReadiness(ready bool)
+}
+
 // NoopMetrics discards every metric update.
 type NoopMetrics struct{}
 
 // NewNoopMetrics returns a MetricsCollector that discards all updates.
 func NewNoopMetrics() MetricsCollector { return NoopMetrics{} }
 
-func (NoopMetrics) UpdateFromRaftStats(map[string]string)    {}
-func (NoopMetrics) IncLeaderChanges()                        {}
-func (NoopMetrics) ObserveFollowerHeartbeat(string, float64) {}
-func (NoopMetrics) ObserveAppliedIndexDelta(string, float64) {}
-func (NoopMetrics) IncJoinAttempts()                         {}
-func (NoopMetrics) IncJoinFailures()                         {}
-func (NoopMetrics) IncDNSResolutionFailures()                {}
-func (NoopMetrics) IncDialRetries()                          {}
-func (NoopMetrics) IncLeadershipTransfers()                  {}
-func (NoopMetrics) IncDeadServersDetected()                  {}
-func (NoopMetrics) SetKeyringTerm(uint64)                    {}
-func (NoopMetrics) SetKeyringActiveKeyAgeSeconds(float64)    {}
-func (NoopMetrics) IncKeyringRotations(string)               {}
+func (NoopMetrics) UpdateFromRaftStats(map[string]string)      {}
+func (NoopMetrics) IncLeaderChanges()                          {}
+func (NoopMetrics) ObserveFollowerHeartbeat(string, float64)   {}
+func (NoopMetrics) ObserveAppliedIndexDelta(string, float64)   {}
+func (NoopMetrics) IncJoinAttempts()                           {}
+func (NoopMetrics) IncJoinFailures()                           {}
+func (NoopMetrics) IncDNSResolutionFailures()                  {}
+func (NoopMetrics) IncDialRetries()                            {}
+func (NoopMetrics) IncLeadershipTransfers()                    {}
+func (NoopMetrics) IncDeadServersDetected()                    {}
+func (NoopMetrics) SetKeyringTerm(uint64)                      {}
+func (NoopMetrics) SetKeyringActiveKeyAgeSeconds(float64)      {}
+func (NoopMetrics) IncKeyringRotations(string)                 {}
+func (NoopMetrics) SetDesiredPeers(int64, int)                 {}
+func (NoopMetrics) ObserveMembershipTransition(string, int)    {}
+func (NoopMetrics) SetDrainMode(string, float64)               {}
+func (NoopMetrics) SetInstalledKeyring(uint64, uint64, string) {}
+func (NoopMetrics) IncKeyringInstallFailures()                 {}
+func (NoopMetrics) SetRotationPhase(string)                    {}
+func (NoopMetrics) SetRotationGateBlockers(int)                {}
+func (NoopMetrics) SetKeyringCacheSource(string)               {}
+func (NoopMetrics) IncCleanRejoins()                           {}
+func (NoopMetrics) SetReadiness(bool)                          {}
 
 // PrometheusMetrics is the Prometheus-backed MetricsCollector.
 type PrometheusMetrics struct {
@@ -65,6 +91,20 @@ type PrometheusMetrics struct {
 	keyringTerm        prometheus.Gauge
 	keyringActiveAge   prometheus.Gauge
 	keyringRotations   *prometheus.CounterVec
+
+	desiredGeneration      prometheus.Gauge
+	desiredReplicas        prometheus.Gauge
+	membershipTransitions  *prometheus.CounterVec
+	drainMode              *prometheus.GaugeVec
+	installedKeyringTerm   prometheus.Gauge
+	installedKeyringIndex  prometheus.Gauge
+	installedKeyringDigest *prometheus.GaugeVec
+	keyringInstallFailures prometheus.Counter
+	rotationPhase          *prometheus.GaugeVec
+	rotationGateBlockers   prometheus.Gauge
+	cacheSource            *prometheus.GaugeVec
+	cleanRejoins           prometheus.Counter
+	readiness              prometheus.Gauge
 }
 
 // NewPrometheusMetrics creates and registers the raft metrics on reg. A nil
@@ -151,6 +191,58 @@ func NewPrometheusMetrics(reg prometheus.Registerer) *PrometheusMetrics {
 			Name: "raft_tls_keyring_rotations_total",
 			Help: "Total number of TLS keyring rotations by status.",
 		}, []string{"status"}),
+		desiredGeneration: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_desired_generation",
+			Help: "Generation of the live desired StatefulSet specification.",
+		}),
+		desiredReplicas: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_desired_replicas",
+			Help: "Number of desired peers.",
+		}),
+		membershipTransitions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "raft_membership_transitions_total",
+			Help: "Total membership transitions by action.",
+		}, []string{"action"}),
+		drainMode: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "raft_drain_mode",
+			Help: "Current drain mode (1 for the active mode).",
+		}, []string{"mode"}),
+		installedKeyringTerm: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_tls_keyring_installed_term",
+			Help: "Term of the durably installed TLS keyring.",
+		}),
+		installedKeyringIndex: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_tls_keyring_installed_index",
+			Help: "Raft log index of the durably installed TLS keyring.",
+		}),
+		installedKeyringDigest: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "raft_tls_keyring_installed_digest",
+			Help: "Currently installed TLS keyring digest.",
+		}, []string{"digest"}),
+		keyringInstallFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "raft_tls_keyring_install_failures_total",
+			Help: "Total number of failed durable TLS keyring installations.",
+		}),
+		rotationPhase: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "raft_tls_keyring_rotation_phase",
+			Help: "Current keyring rotation phase (1 for the active phase).",
+		}, []string{"phase"}),
+		rotationGateBlockers: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_tls_keyring_gate_blockers",
+			Help: "Number of configured servers blocking the current rotation gate.",
+		}),
+		cacheSource: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "raft_tls_keyring_cache_source",
+			Help: "Keyring recovery source (1 for the selected source).",
+		}, []string{"source"}),
+		cleanRejoins: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "raft_clean_rejoins_total",
+			Help: "Total automatic clean rejoins.",
+		}),
+		readiness: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_ready",
+			Help: "Whether the node is ready (1) or not (0).",
+		}),
 	}
 	m.state = registerCollector(reg, m.state)
 	m.term = registerCollector(reg, m.term)
@@ -171,6 +263,19 @@ func NewPrometheusMetrics(reg prometheus.Registerer) *PrometheusMetrics {
 	m.keyringTerm = registerCollector(reg, m.keyringTerm)
 	m.keyringActiveAge = registerCollector(reg, m.keyringActiveAge)
 	m.keyringRotations = registerCollector(reg, m.keyringRotations)
+	m.desiredGeneration = registerCollector(reg, m.desiredGeneration)
+	m.desiredReplicas = registerCollector(reg, m.desiredReplicas)
+	m.membershipTransitions = registerCollector(reg, m.membershipTransitions)
+	m.drainMode = registerCollector(reg, m.drainMode)
+	m.installedKeyringTerm = registerCollector(reg, m.installedKeyringTerm)
+	m.installedKeyringIndex = registerCollector(reg, m.installedKeyringIndex)
+	m.installedKeyringDigest = registerCollector(reg, m.installedKeyringDigest)
+	m.keyringInstallFailures = registerCollector(reg, m.keyringInstallFailures)
+	m.rotationPhase = registerCollector(reg, m.rotationPhase)
+	m.rotationGateBlockers = registerCollector(reg, m.rotationGateBlockers)
+	m.cacheSource = registerCollector(reg, m.cacheSource)
+	m.cleanRejoins = registerCollector(reg, m.cleanRejoins)
+	m.readiness = registerCollector(reg, m.readiness)
 	return m
 }
 
@@ -233,4 +338,57 @@ func (m *PrometheusMetrics) SetKeyringActiveKeyAgeSeconds(v float64) {
 }
 func (m *PrometheusMetrics) IncKeyringRotations(status string) {
 	m.keyringRotations.WithLabelValues(status).Inc()
+}
+
+func (m *PrometheusMetrics) SetDesiredPeers(generation int64, replicas int) {
+	m.desiredGeneration.Set(float64(generation))
+	m.desiredReplicas.Set(float64(replicas))
+}
+
+func (m *PrometheusMetrics) ObserveMembershipTransition(action string, count int) {
+	m.membershipTransitions.WithLabelValues(action).Add(float64(count))
+}
+
+func (m *PrometheusMetrics) SetDrainMode(mode string, seconds float64) {
+	m.drainMode.Reset()
+	m.drainMode.WithLabelValues(mode).Set(seconds)
+}
+
+func (m *PrometheusMetrics) SetInstalledKeyring(term, index uint64, digest string) {
+	m.installedKeyringTerm.Set(float64(term))
+	m.installedKeyringIndex.Set(float64(index))
+	m.installedKeyringDigest.Reset()
+	if digest != "" {
+		m.installedKeyringDigest.WithLabelValues(digest).Set(1)
+	}
+}
+
+func (m *PrometheusMetrics) IncKeyringInstallFailures() { m.keyringInstallFailures.Inc() }
+
+func (m *PrometheusMetrics) SetRotationPhase(phase string) {
+	m.rotationPhase.Reset()
+	if phase != "" {
+		m.rotationPhase.WithLabelValues(phase).Set(1)
+	}
+}
+
+func (m *PrometheusMetrics) SetRotationGateBlockers(count int) {
+	m.rotationGateBlockers.Set(float64(count))
+}
+
+func (m *PrometheusMetrics) SetKeyringCacheSource(source string) {
+	m.cacheSource.Reset()
+	if source != "" {
+		m.cacheSource.WithLabelValues(source).Set(1)
+	}
+}
+
+func (m *PrometheusMetrics) IncCleanRejoins() { m.cleanRejoins.Inc() }
+
+func (m *PrometheusMetrics) SetReadiness(ready bool) {
+	if ready {
+		m.readiness.Set(1)
+		return
+	}
+	m.readiness.Set(0)
 }

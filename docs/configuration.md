@@ -63,7 +63,7 @@ uses `DAGGER_KUBERNETES_RAFT_*`. Dots become underscores
 |---|---|---|---|
 | `enabled` | bool | `false` | Multi-node requires TLS unless insecure is allowed. |
 | `dir` | string | `<dir>/tls` | TLS material directory (`0700`). |
-| `pki_mode` | string | `shared-ca` | `shared-ca` or `self-signed`. |
+| `pki_mode` | string | `self-signed` | `self-signed` or `shared-ca`. Existing clusters should pin `shared-ca` until migrated. |
 | `validity` | duration | `8760h` | Leaf validity. |
 | `ca_validity` | duration | `262800h` | CA validity (clamped to 10 years by `goca`). |
 | `safety_margin` | duration | `168h` | Re-issue window before expiry. |
@@ -85,6 +85,12 @@ uses `DAGGER_KUBERNETES_RAFT_*`. Dots become underscores
 Manual `ca_cert`, `cert`, and `key` must be set together. Multi-node without
 manual certs requires `allow_auto_ca_multi_node=true`, a Kubernetes client,
 and `ca_secret`.
+
+The flat adapters (`FromDaggerKubernetes` and `FromGohookbridgeFlags`) map
+`PKIMode`, `CAValidity`, safety margin, rotation/reload/grace settings, and the
+other advertised flat fields. An empty adapter `PKIMode` keeps `shared-ca` for
+existing callers; new installs request `self-signed` explicitly. Nil pointer
+booleans (`KeyringRotationEnabled`, `BatchApplyCh`) keep the enabled default.
 
 ## `storage`
 

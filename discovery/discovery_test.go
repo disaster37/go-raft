@@ -1,9 +1,12 @@
 package discovery
 
 import (
+	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -340,10 +343,216 @@ func TestStaticSynthesizeSelf(t *testing.T) {
 	}
 }
 
+func TestCanonicalPeersRejectsDuplicatesAndEmpty(t *testing.T) {
+	if _, err := CanonicalPeers([]Peer{{ID: "", Address: "a:1"}}); err == nil {
+		t.Fatal("expected empty id error")
+	}
+	if _, err := CanonicalPeers([]Peer{{ID: "a", Address: ""}}); err == nil {
+		t.Fatal("expected empty address error")
+	}
+	if _, err := CanonicalPeers([]Peer{{ID: "a", Address: "a:1"}, {ID: "a", Address: "b:1"}}); err == nil {
+		t.Fatal("expected duplicate id error")
+	}
+	if _, err := CanonicalPeers([]Peer{{ID: "a", Address: "x:1"}, {ID: "b", Address: "x:1"}}); err == nil {
+		t.Fatal("expected duplicate address error")
+	}
+	peers, err := CanonicalPeers([]Peer{{ID: "b", Address: "b:1"}, {ID: "a", Address: "a:1"}})
+	if err != nil || peers[0].ID != "a" {
+		t.Fatalf("peers = %+v err=%v", peers, err)
+	}
+}
+
+type fixedResolver struct {
+	peers []Peer
+	self  Peer
+}
+
+func (r fixedResolver) Resolve() ([]Peer, error) { return r.peers, nil }
+func (r fixedResolver) Self() (Peer, error)      { return r.self, nil }
+
+func TestResolveBootstrapStateIdentityMismatch(t *testing.T) {
+	resolver := fixedResolver{
+		peers: []Peer{{ID: "self", Address: "self:1"}, {ID: "other", Address: "other:1"}},
+		self:  Peer{ID: "self", Address: "self:1"},
+	}
+	cfg := &Config{NodeID: "configured"}
+	if _, _, err := ResolveBootstrapState(cfg, resolver, t.TempDir()); err == nil {
+		t.Fatal("expected configured/resolver identity mismatch")
+	}
+	dup := fixedResolver{
+		peers: []Peer{{ID: "a", Address: "a:1"}, {ID: "a", Address: "b:1"}},
+		self:  Peer{ID: "a", Address: "a:1"},
+	}
+	if _, _, err := ResolveBootstrapState(&Config{NodeID: "a"}, dup, t.TempDir()); err == nil {
+		t.Fatal("expected duplicate peer error")
+	}
+}
+
+func TestDeriveAdvertiseAddressRejectsWildcard(t *testing.T) {
+	if _, err := DeriveAdvertiseAddr(&Config{AdvertiseAddr: "0.0.0.0:1"}, "host"); err == nil {
+		t.Fatal("expected wildcard error")
+	}
+	if _, err := DeriveAdvertiseAddr(&Config{AdvertiseAddr: ":1"}, "host"); err == nil {
+		t.Fatal("expected empty host error")
+	}
+	if got, err := DeriveAdvertiseAddr(&Config{BindAddr: "127.0.0.1:9001"}, "host"); err != nil || got != "127.0.0.1:9001" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
+
 func TestDNSSelfUsesHostname(t *testing.T) {
 	r := &DNSPeerResolver{cfg: Config{StatefulSetName: "sts", HeadlessService: "h", Namespace: "n", AdvertiseAddr: "a:1"}}
 	self, err := r.Self()
 	if err != nil || self.Address != "a:1" {
 		t.Fatalf("self = %+v err=%v", self, err)
+	}
+}
+
+func TestDNSPeerResolverResolveDesiredPeers(t *testing.T) {
+	cfg := &Config{
+		Replicas:        2,
+		StatefulSetName: "sts",
+		HeadlessService: "h",
+		Namespace:       "n",
+		RaftPort:        9000,
+	}
+	r := &DNSPeerResolver{cfg: *cfg, clusterDomain: "cluster.local"}
+	peers, generation, err := r.ResolveDesiredPeers(context.Background())
+	if err != nil {
+		t.Fatalf("ResolveDesiredPeers: %v", err)
+	}
+	if generation != 2 || len(peers) != 2 {
+		t.Fatalf("generation=%d peers=%+v", generation, peers)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := r.ResolveDesiredPeers(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled resolve err = %v", err)
+	}
+	broken := &DNSPeerResolver{cfg: Config{Replicas: 0}}
+	if _, _, err := broken.ResolveDesiredPeers(context.Background()); err == nil {
+		t.Fatal("expected resolve error")
+	}
+}
+
+type erroringResolver struct {
+	selfErr    error
+	resolveErr error
+	self       Peer
+	peers      []Peer
+}
+
+func (r erroringResolver) Self() (Peer, error) {
+	if r.selfErr != nil {
+		return Peer{}, r.selfErr
+	}
+	return r.self, nil
+}
+
+func (r erroringResolver) Resolve() ([]Peer, error) {
+	if r.resolveErr != nil {
+		return nil, r.resolveErr
+	}
+	return r.peers, nil
+}
+
+func TestResolveBootstrapStateAdditionalBranches(t *testing.T) {
+	if _, _, err := ResolveBootstrapState(&Config{NodeID: "a"}, erroringResolver{selfErr: errors.New("self")}, t.TempDir()); err == nil {
+		t.Fatal("expected self error")
+	}
+	resolver := erroringResolver{self: Peer{ID: "a", Address: "a:1"}, resolveErr: errors.New("resolve")}
+	if _, _, err := ResolveBootstrapState(&Config{NodeID: "a"}, resolver, t.TempDir()); err == nil {
+		t.Fatal("expected resolve error")
+	}
+	missing := erroringResolver{
+		self:  Peer{ID: "self", Address: "self:1"},
+		peers: []Peer{{ID: "other", Address: "other:1"}},
+	}
+	if _, _, err := ResolveBootstrapState(&Config{NodeID: "self"}, missing, t.TempDir()); err == nil {
+		t.Fatal("expected self-not-present error")
+	}
+	// A resolver that cannot identify self may still work when the desired
+	// set can be labelled with the generated node ID.
+	dir := t.TempDir()
+	generated, bootstrap, err := ResolveBootstrapState(&Config{}, fixedResolver{
+		self:  Peer{},
+		peers: []Peer{{Address: "a:1"}, {ID: "zzz", Address: "b:1"}},
+	}, dir)
+	if err != nil {
+		t.Fatalf("generated identity: %v", err)
+	}
+	if generated == "" || !bootstrap {
+		t.Fatalf("id=%q bootstrap=%v", generated, bootstrap)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "node-id")); err != nil {
+		t.Fatalf("node-id not persisted: %v", err)
+	}
+}
+
+func TestLoadOrGenerateNodeIDAdditionalBranches(t *testing.T) {
+	first, err := loadOrGenerateNodeID("")
+	if err != nil || first == "" {
+		t.Fatalf("empty dir id=%q err=%v", first, err)
+	}
+	dirFile := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(dirFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrGenerateNodeID(dirFile); err == nil {
+		t.Fatal("expected mkdir/read error for file data dir")
+	}
+	// Reusing a directory keeps the persisted identity stable.
+	dir := t.TempDir()
+	a, err := loadOrGenerateNodeID(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := loadOrGenerateNodeID(dir)
+	if err != nil || a != b {
+		t.Fatalf("persisted ids differ: %q vs %q err=%v", a, b, err)
+	}
+}
+
+func TestParseLegacyPeersEmptyAssignment(t *testing.T) {
+	peers := ParseLegacyPeers([]string{"=", "a=b:1", "  =  "})
+	if len(peers) != 1 || peers[0].ID != "a" || peers[0].Address != "b:1" {
+		t.Fatalf("peers = %+v", peers)
+	}
+}
+
+func TestPodSANsDeduplicatesEmptyHostname(t *testing.T) {
+	dns, _ := PodSANs(&Config{HeadlessService: "h", Namespace: "n"}, "")
+	if len(dns) == 0 || dns[0] != "localhost" {
+		t.Fatalf("dns = %v", dns)
+	}
+	for _, name := range dns {
+		if name == "" {
+			t.Fatalf("empty SAN survived deduplication: %v", dns)
+		}
+	}
+}
+
+func TestResolveBootstrapStateWithoutResolverPersistsIdentity(t *testing.T) {
+	dir := t.TempDir()
+	id, bootstrap, err := ResolveBootstrapState(&Config{}, nil, dir)
+	if err != nil {
+		t.Fatalf("nil resolver: %v", err)
+	}
+	if id == "" || !bootstrap {
+		t.Fatalf("id=%q bootstrap=%v", id, bootstrap)
+	}
+	if persisted, err := os.ReadFile(filepath.Join(dir, "node-id")); err != nil || strings.TrimSpace(string(persisted)) != id {
+		t.Fatalf("persisted = %q err=%v", persisted, err)
+	}
+}
+
+func TestLoadOrGenerateNodeIDMkdirFailure(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := loadOrGenerateNodeID(link); err == nil {
+		t.Fatal("expected mkdir error for dangling symlink data dir")
 	}
 }

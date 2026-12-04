@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	"github.com/spf13/viper"
@@ -41,7 +43,7 @@ func DefaultConfig() Config {
 			HeadlessService: "",
 			Namespace:       "",
 			ClusterDomain:   "cluster.local",
-			RaftPort:        8081,
+			RaftPort:        0,
 		},
 		Transport: TransportConfig{
 			MaxPool:           1,
@@ -54,7 +56,7 @@ func DefaultConfig() Config {
 		TLS: TLSConfig{
 			Enabled:                false,
 			Dir:                    "",
-			PKIMode:                PKIModeSharedCA,
+			PKIMode:                PKIModeSelfSigned,
 			Validity:               8760 * time.Hour,
 			CAValidity:             30 * 365 * 24 * time.Hour,
 			SafetyMargin:           7 * 24 * time.Hour,
@@ -98,6 +100,15 @@ func DefaultConfig() Config {
 			CheckPeerResolvable: true,
 		},
 	}
+}
+
+func deriveRaftPort(bindAddr string) int {
+	if _, port, err := net.SplitHostPort(bindAddr); err == nil {
+		if p, convErr := strconv.Atoi(port); convErr == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return 8081
 }
 
 // ApplyDefaults fills zero-valued fields with defaults. It is safe to call on
@@ -160,7 +171,10 @@ func ApplyDefaults(cfg *Config) {
 		cfg.Discovery.ClusterDomain = d.Discovery.ClusterDomain
 	}
 	if cfg.Discovery.RaftPort == 0 {
-		cfg.Discovery.RaftPort = d.Discovery.RaftPort
+		cfg.Discovery.RaftPort = deriveRaftPort(cfg.BindAddr)
+	}
+	if cfg.Discovery.Replicas == 0 {
+		cfg.Discovery.Replicas = d.Discovery.Replicas
 	}
 
 	if cfg.Transport.MaxPool == 0 {
