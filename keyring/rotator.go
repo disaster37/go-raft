@@ -68,6 +68,8 @@ type RotatorConfig struct {
 	// SnapshotNow forces a Raft snapshot. Failures are logged and metricized
 	// but never roll back a committed state.
 	SnapshotNow func() error
+	// IsDraining stops all rotation transitions once shutdown drain begins.
+	IsDraining func() bool
 }
 
 // PhasedRotator runs the three-phase key/CA rotation loop on the leader.
@@ -78,6 +80,8 @@ type PhasedRotator struct {
 	stagedPublishedTerm uint64
 	stagedPublishedIdx  uint64
 	stagedPublishedDig  string
+	settledPublishedDig string
+	leaderObserved      bool
 }
 
 // NewPhasedRotator returns a phased rotator.
@@ -112,7 +116,11 @@ func (r *PhasedRotator) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if r.cfg.Applier == nil || !r.cfg.Applier.IsLeader() {
+			if r.cfg.Applier == nil || r.draining() {
+				continue
+			}
+			if !r.cfg.Applier.IsLeader() {
+				r.observeLeadership(false)
 				continue
 			}
 			if _, err := r.RotateOnce(ctx); err != nil {
@@ -130,9 +138,14 @@ func (r *PhasedRotator) Start(ctx context.Context) {
 // RotateOnce advances the state machine by at most one transition. The phase
 // is derived solely from replicated keyring state.
 func (r *PhasedRotator) RotateOnce(ctx context.Context) (time.Time, error) {
-	if r.cfg.Applier == nil || !r.cfg.Applier.IsLeader() {
+	if r.draining() {
 		return time.Time{}, nil
 	}
+	if r.cfg.Applier == nil || !r.cfg.Applier.IsLeader() {
+		r.observeLeadership(false)
+		return time.Time{}, nil
+	}
+	r.observeLeadership(true)
 	r.lock()
 	defer r.unlock()
 
@@ -160,6 +173,12 @@ func (r *PhasedRotator) RotateOnce(ctx context.Context) (time.Time, error) {
 		if len(kr.Keys) != 1 {
 			return time.Time{}, fmt.Errorf("stable keyring has %d keys, expected 1", len(kr.Keys))
 		}
+		// Reconcile the settled bundle before starting any new rotation. A
+		// failed settled publication must not roll back Raft, and it blocks
+		// the next rotation until the committed STABLE state is published.
+		if err := r.publishSettled(ctx, kr); err != nil {
+			return time.Time{}, err
+		}
 		if now.Sub(active.CreatedTime) < r.cfg.RotationPeriod {
 			return time.Time{}, nil
 		}
@@ -172,8 +191,23 @@ func (r *PhasedRotator) RotateOnce(ctx context.Context) (time.Time, error) {
 			ActiveKeyID: kr.Keys[0].ID,
 			Term:        kr.Term + 1,
 		}
-		if _, err := r.cfg.Applier.ApplyKeyring(ctx, next); err != nil {
+		index, err := r.cfg.Applier.ApplyKeyring(ctx, next)
+		if err != nil {
 			return time.Time{}, fmt.Errorf("stage new key: %w", err)
+		}
+		committed, err := r.committedKeyring(next.Term, index)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("verify committed staged keyring: %w", err)
+		}
+		digest, err := committed.CanonicalDigest(r.clusterID())
+		if err != nil {
+			return time.Time{}, err
+		}
+		// Publish the exact committed STAGED state before returning. If the
+		// publication fails, the committed STAGED state is retained and the
+		// STAGED branch retries from the same exact index on the next tick.
+		if err := r.publishStaged(ctx, committed, digest); err != nil {
+			return time.Time{}, err
 		}
 		r.cfg.Metrics.IncKeyringRotations("staged")
 		return now, nil
@@ -233,14 +267,20 @@ func (r *PhasedRotator) RotateOnce(ctx context.Context) (time.Time, error) {
 			ActiveKeyID: active.ID,
 			Term:        kr.Term + 1,
 		}
-		if _, err := r.cfg.Applier.ApplyKeyring(ctx, next); err != nil {
+		index, err := r.cfg.Applier.ApplyKeyring(ctx, next)
+		if err != nil {
 			return time.Time{}, fmt.Errorf("prune old key: %w", err)
 		}
 		r.cfg.Metrics.IncKeyringRotations("pruned")
-		if r.cfg.AfterPrune != nil {
-			if err := r.cfg.AfterPrune(ctx, next.Clone()); err != nil {
-				r.cfg.Logger.Warn("publish settled recovery bundle failed", map[string]any{"error": err.Error()})
-			}
+		committed, err := r.committedKeyring(next.Term, index)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("verify committed settled keyring: %w", err)
+		}
+		// A settled publication failure does not roll back the committed
+		// prune. It blocks another rotation until a later tick reconciles the
+		// committed STABLE bundle.
+		if err := r.publishSettled(ctx, committed); err != nil {
+			return time.Time{}, err
 		}
 		r.snapshot()
 		return now, nil
@@ -252,7 +292,11 @@ func (r *PhasedRotator) RotateOnce(ctx context.Context) (time.Time, error) {
 // CheckCommitted advances one commit gate. It returns true when the keyring
 // transitioned.
 func (r *PhasedRotator) CheckCommitted(ctx context.Context) (bool, error) {
+	if r.draining() {
+		return false, nil
+	}
 	if r.cfg.Applier == nil || !r.cfg.Applier.IsLeader() {
+		r.observeLeadership(false)
 		return false, nil
 	}
 	before, err := r.cfg.Applier.ReadKeyring()
@@ -321,7 +365,9 @@ func (r *PhasedRotator) publishStaged(ctx context.Context, kr *TLSKeyring, diges
 	if alreadyPublished {
 		return nil
 	}
-	if err := r.cfg.BeforeActivate(ctx, kr.Clone()); err != nil {
+	publishCtx, cancel := r.publicationContext(ctx)
+	defer cancel()
+	if err := r.cfg.BeforeActivate(publishCtx, kr.Clone()); err != nil {
 		return fmt.Errorf("publish staged recovery bundle: %w", err)
 	}
 	r.publishMu.Lock()
@@ -330,6 +376,85 @@ func (r *PhasedRotator) publishStaged(ctx context.Context, kr *TLSKeyring, diges
 	r.stagedPublishedDig = digest
 	r.publishMu.Unlock()
 	return nil
+}
+
+// publishSettled publishes the committed STABLE bundle exactly once per
+// digest. Repeated ticks and equal-digest store writes are no-ops.
+func (r *PhasedRotator) publishSettled(ctx context.Context, kr *TLSKeyring) error {
+	if r.cfg.AfterPrune == nil || kr == nil {
+		return nil
+	}
+	digest, err := kr.CanonicalDigest(r.clusterID())
+	if err != nil {
+		return err
+	}
+	r.publishMu.Lock()
+	alreadyPublished := r.settledPublishedDig == digest
+	r.publishMu.Unlock()
+	if alreadyPublished {
+		return nil
+	}
+	publishCtx, cancel := r.publicationContext(ctx)
+	defer cancel()
+	if err := r.cfg.AfterPrune(publishCtx, kr.Clone()); err != nil {
+		return fmt.Errorf("publish settled recovery bundle: %w", err)
+	}
+	r.publishMu.Lock()
+	r.settledPublishedDig = digest
+	r.publishMu.Unlock()
+	return nil
+}
+
+// publicationContext bounds a recovery-bundle publication. Rotation holds the
+// cluster transition lock, so a slow or conflicting store write must not block
+// membership reconciliation or drain indefinitely.
+func (r *PhasedRotator) publicationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := r.cfg.CheckInterval
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// committedKeyring re-reads the exact index-normalized committed keyring after
+// an apply. A mismatch means the caller must retry from committed state rather
+// than publishing a prospective keyring.
+func (r *PhasedRotator) committedKeyring(wantTerm, wantIndex uint64) (*TLSKeyring, error) {
+	committed, err := r.cfg.Applier.ReadKeyring()
+	if err != nil {
+		return nil, err
+	}
+	if committed == nil {
+		return nil, fmt.Errorf("committed keyring is missing")
+	}
+	if committed.Term != wantTerm || committed.AppliedIndex != wantIndex {
+		return nil, fmt.Errorf("committed keyring is term=%d index=%d, want term=%d index=%d", committed.Term, committed.AppliedIndex, wantTerm, wantIndex)
+	}
+	return committed, nil
+}
+
+// observeLeadership resets publication tracking when leadership is newly
+// acquired so a new leader reconciles the committed bundles even if an earlier
+// leader already published an older view.
+func (r *PhasedRotator) observeLeadership(leader bool) {
+	r.publishMu.Lock()
+	defer r.publishMu.Unlock()
+	if !leader {
+		r.leaderObserved = false
+		return
+	}
+	if r.leaderObserved {
+		return
+	}
+	r.leaderObserved = true
+	r.settledPublishedDig = ""
+	r.stagedPublishedTerm = 0
+	r.stagedPublishedIdx = 0
+	r.stagedPublishedDig = ""
+}
+
+func (r *PhasedRotator) draining() bool {
+	return r.cfg.IsDraining != nil && r.cfg.IsDraining()
 }
 
 func (r *PhasedRotator) clusterID() string {

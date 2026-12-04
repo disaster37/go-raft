@@ -28,12 +28,12 @@ import (
 	"github.com/disaster37/go-raft/storage"
 )
 
-//nolint:gosec // These are Secret data keys, not credentials.
+//nolint:gosec // G101 false positive: these are Kubernetes Secret data-key names, not credentials.
 const (
 	secretKeyCACert        = "ca.crt"
 	secretKeyCAKey         = "ca.key"
 	secretKeyCABundle      = "ca-bundle.crt"
-	secretKeyKeyring       = "keyring.json" /*nolint:gosec // a data key, not a credential*/
+	secretKeyKeyring       = "keyring.json"
 	secretKeyClusterID     = "cluster-id"
 	secretKeyBootstrapTok  = "bootstrap-token"
 	secretKeyBootstrapStat = "bootstrap-state"

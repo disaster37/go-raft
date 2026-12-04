@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -254,7 +255,7 @@ func TestInternalHandleEcho(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: nil}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -361,6 +362,36 @@ func TestInternalNilRaftMethods(t *testing.T) {
 	n.closeIdleConnections()
 }
 
+// waitForMemberAddress reconciles until id is committed at address. The
+// background join loop reconciles concurrently, so a single call may observe
+// the member as already removed (re-adding it) instead of reporting an update.
+func waitForMemberAddress(t *testing.T, n *Node, desired []discovery.Peer, id, address string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, _, _, err := n.ReconcileMembership(desired, time.Second); err != nil {
+			t.Fatalf("update reconcile: %v", err)
+		}
+		cfg, err := n.GetConfiguration()
+		if err != nil {
+			t.Fatalf("get configuration: %v", err)
+		}
+		for _, srv := range cfg.Servers {
+			if string(srv.ID) != id {
+				continue
+			}
+			if string(srv.Address) == address {
+				return
+			}
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for %s at %s", id, address)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestInternalReconcileMembershipBranches(t *testing.T) {
 	n := newInternalNode(t)
 	desired := []discovery.Peer{
@@ -372,10 +403,7 @@ func TestInternalReconcileMembershipBranches(t *testing.T) {
 		t.Fatalf("added = %v err=%v", added, err)
 	}
 	desired[1].Address = "127.0.0.1:2"
-	_, updated, _, err := n.ReconcileMembership(desired, time.Second)
-	if err != nil || len(updated) != 1 || updated[0] != "nv" {
-		t.Fatalf("updated = %v err=%v", updated, err)
-	}
+	waitForMemberAddress(t, n, desired, "nv", "127.0.0.1:2", 5*time.Second)
 	deadline := time.Now().Add(5 * time.Second)
 	removedAny := false
 	for time.Now().Before(deadline) {
@@ -512,7 +540,8 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 	}
 	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
 	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
-	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger(), autopilot: ap}
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
+	n.autopilotPtr.Store(ap)
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -524,6 +553,7 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(tlsConn).Encode(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
+		_ = tlsConn.Close()
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -533,6 +563,63 @@ func TestInternalHandleEchoSuccess(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("echo was not recorded")
+}
+
+func TestInternalHandleEchoRejectsOversizedAndTrailingPayloads(t *testing.T) {
+	ca, _ := pki.NewMintingCA("ca", "org", time.Hour)
+	certPEM, keyPEM, _ := ca.IssuePeerCertificate("node", "org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
+	leaf, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(leaf, ca.CertPool(), ca.CertPool(), true)
+	ap := autopilot.New(config.AutopilotConfig{Enabled: true}, nil, "local", nil, nil, nil)
+	n := &Node{tlsProvider: provider, logger: observ.NewNoopLogger()}
+	n.autopilotPtr.Store(ap)
+
+	valid, err := json.Marshal(autopilot.EchoUpdate{NodeID: "n1", AppliedIndex: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized, err := json.Marshal(autopilot.EchoUpdate{NodeID: strings.Repeat("x", 70*1024), AppliedIndex: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"oversized", oversized},
+		{"trailing", append(append([]byte(nil), valid...), valid...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			defer client.Close()
+			done := make(chan struct{})
+			go func() {
+				n.handleEcho(server)
+				close(done)
+			}()
+			go func() {
+				_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+				tlsConn := tls.Client(client, provider.DialTLSConfig("127.0.0.1"))
+				if err := tlsConn.Handshake(); err != nil {
+					return
+				}
+				_, _ = tlsConn.Write(tc.payload)
+				_ = tlsConn.Close()
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("echo handler did not reject the payload")
+			}
+			if _, ok := ap.GetFollowerState("n1"); ok {
+				t.Fatal("rejected echo recorded follower state")
+			}
+		})
+	}
 }
 
 func TestInternalGenerationErrors(t *testing.T) {

@@ -11,7 +11,13 @@
 | `raft.tls.*` | `Config.TLS.*` |
 | `raft.autopilot.*` | `Config.Autopilot.*` |
 
-Use `config.FromDaggerKubernetes` to map the existing shape in one call.
+Use `config.FromDaggerKubernetes` to map the existing shape in one call. The
+adapter is additive: an empty `PKIMode` keeps `shared-ca` for existing
+installs, while new installs must request `self-signed` explicitly. It also
+maps `CAValidity`, `SafetyMargin`, keyring rotation enable/period/check
+interval, `ReloadPollInterval`, `TerminationGracePeriod`, snapshot and
+transport fields, and the remaining advertised flat fields. `nil`
+`KeyringRotationEnabled`/`BatchApplyCh` keep the enabled library default.
 
 ## Repository symbols
 
@@ -22,7 +28,7 @@ Use `config.FromDaggerKubernetes` to map the existing shape in one call.
 | `RaftStore.WaitForCleanState` | `Node.WaitForCleanState` |
 | `RaftStore.Apply` | `Node.Apply` / `Node.ApplyCommand` |
 | `RaftStore.ReconcileMembership` | `Node.ReconcileMembership` |
-| `RaftStore.LeaveCluster` | `Node.LeaveCluster` |
+| `RaftStore.LeaveCluster` | `Node.LeaveCluster` (leader-only helper) / `Node.DrainForShutdown` (termination path) |
 | `RaftStore.IsRemoved` | `Node.IsRemoved` |
 | `repository.PeerResolver` | `discovery.PeerResolver` |
 | `repository.RaftPeer` | `discovery.Peer` |
@@ -57,8 +63,13 @@ envelope FSM forwards session bucket mutations to it on every node.
   guard, so split-brain and unreachable-peer stalls are avoided.
 - `WaitForCleanState` uses the same commit/applied/fsm_pending/last_contact
   checks.
-- The in-band keyring replaces the static CA pool; the bootstrap CA remains
-  trusted until Term 3.
+- The selected in-band keyring is the sole identity/version/trust authority.
+  Bootstrap CA material is pre-Raft only; once a replicated keyring is
+  installed, the transport view is built from that keyring. There is no
+  separate Term-3 bootstrap-trust drop, and `Manager.DropBootstrapTrust` is a
+  compatibility no-op.
+- Signal-time `LeaveCluster` is replaced by bounded `DrainForShutdown` in the
+  termination path. Ordinary `Close` never changes membership.
 
 ## CloudWeGo Hertz integration
 

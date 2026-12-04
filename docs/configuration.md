@@ -86,6 +86,12 @@ Manual `ca_cert`, `cert`, and `key` must be set together. Multi-node without
 manual certs requires `allow_auto_ca_multi_node=true`, a Kubernetes client,
 and `ca_secret`.
 
+The flat adapters (`FromDaggerKubernetes` and `FromGohookbridgeFlags`) map
+`PKIMode`, `CAValidity`, safety margin, rotation/reload/grace settings, and the
+other advertised flat fields. An empty adapter `PKIMode` keeps `shared-ca` for
+existing callers; new installs request `self-signed` explicitly. Nil pointer
+booleans (`KeyringRotationEnabled`, `BatchApplyCh`) keep the enabled default.
+
 ## `storage`
 
 | Key | Type | Default | Notes |

@@ -23,14 +23,15 @@ pre-cluster bootstrap and phased key rotation patterns from HashiCorp Vault.
   stale PVCs.
 - **Dynamic mTLS**: hot-reloads both leaf certificates and CA pools via
   `GetConfigForClient` (server) and per-dial `DialTLSConfig` (client).
-- **Vault-style phased TLS keyring**: two-phase stage/activate rotation with
-  dual trust, follower applied-index tracking, and crash/leader-change
-  recovery.
+- **Vault-style phased TLS keyring**: three-phase stage/gate/activate/prune
+  rotation with dual trust, exact `(Term, AppliedIndex, Digest)` installation
+  gates, post-commit Secret publication, and crash/leader-change recovery.
 - **Bootstrap PKI before Raft exists**: Kubernetes Secret, manual PEM files,
-  or local CA, with dual-trust migration into the in-band keyring.
+  or local CA, then the selected replicated keyring becomes the sole trust
+  authority. `leaf.pem` is only a derived, revalidated SharedCA cache.
 - **Built-in FSMs**: in-memory and Bolt-backed transactional KV with atomic
   `set-multi`, plus an envelope FSM for system state.
-- **Autopilot**: follower health, `MinFollowerAppliedIndex`, dead-server
+- **Autopilot**: follower health and applied-index tracking, dead-server
   cleanup with quorum and stabilization guards.
 - **HTTP helpers**: `/readyz`, `/startup`, `/livez`, and mTLS leader
   forwarding with loop prevention.
@@ -52,7 +53,7 @@ flowchart LR
         N --> R[PhasedRotator]
     end
     R -->|SysKindSetKeyring| F
-    A -->|MinFollowerAppliedIndex| R
+    A -->|installed state| R
     T -->|mTLS| Peers[(Raft peers)]
 ```
 
@@ -62,14 +63,20 @@ flowchart LR
 sequenceDiagram
     participant L as Leader
     participant FSM as EnvelopeFSM
+    participant S as Secret
     participant F as Followers
     participant TLS as DynamicTLSProvider
-    L->>FSM: Term 2, Keys=[K0,K1], Active=K0
-    FSM->>TLS: trust {K0,K1}, dial with K0
-    L->>FSM: commit AppliedIndex
-    F->>L: echo AppliedIndex
-    L->>L: MinFollowerAppliedIndex >= AppliedIndex
-    L->>FSM: Term 3, Keys=[K1], Active=K1
+
+    L->>FSM: STAGED: Keys=[K0,K1], Active=K0
+    FSM-->>L: committed (Term, AppliedIndex)
+    L->>S: publish exact committed STAGED bundle
+    F->>L: echo (Term, AppliedIndex, Digest, install error)
+    L->>L: exact durable-install gate passes
+    L->>FSM: ACTIVE_DUAL: Active=K1
+    F->>L: echo exact installed state
+    L->>L: exact durable-install gate passes
+    L->>FSM: prune: Keys=[K1], Active=K1
+    L->>S: publish committed settled bundle
     FSM->>TLS: trust {K1}, dial with K1
     TLS->>TLS: close idle pooled connections
 ```
@@ -165,6 +172,7 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model.
 - [`docs/tls-lifecycle.md`](docs/tls-lifecycle.md)
 - [`docs/kubernetes.md`](docs/kubernetes.md)
 - [`docs/operations.md`](docs/operations.md)
+- [`docs/migration-recovery.md`](docs/migration-recovery.md)
 - [`docs/api.md`](docs/api.md)
 - [`docs/design/`](docs/design/) for ADRs.
 

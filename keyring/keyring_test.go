@@ -330,6 +330,28 @@ func TestKeyringFromBootstrapCA(t *testing.T) {
 	if kr.Term != 1 || len(kr.Keys) != 1 || kr.ActiveKeyID != kr.Keys[0].ID {
 		t.Fatalf("keyring = %+v", kr)
 	}
+	same, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, mat, nil, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.ActiveKeyID != kr.ActiveKeyID {
+		t.Fatalf("same certificate produced different bootstrap IDs: %q != %q", same.ActiveKeyID, kr.ActiveKeyID)
+	}
+	otherCA, err := pki.NewMintingCA("other", "org", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCert, otherKey, err := otherCA.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: otherCert, CAKeyPEM: otherKey}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.ActiveKeyID == kr.ActiveKeyID {
+		t.Fatal("different certificates produced the same bootstrap ID")
+	}
 	if _, err := KeyringFromBootstrapCA(config.PKIModeSharedCA, nil, nil, time.Now()); err == nil {
 		t.Fatal("expected nil material error")
 	}
@@ -731,8 +753,8 @@ func TestKeyringFromBootstrapCAInjectedErrors(t *testing.T) {
 }
 
 func TestManagerInjectedErrors(t *testing.T) {
-	origCA, origIssue, origPair := newMintingCAFromPEM, issueOrReuseNodeCert, x509KeyPair
-	t.Cleanup(func() { newMintingCAFromPEM, issueOrReuseNodeCert, x509KeyPair = origCA, origIssue, origPair })
+	origCA, origLeaf, origPair := newMintingCAFromPEM, loadOrIssueLeaf, x509KeyPair
+	t.Cleanup(func() { newMintingCAFromPEM, loadOrIssueLeaf, x509KeyPair = origCA, origLeaf, origPair })
 	provider := transport.NewDynamicTLSProvider(emptyLeaf(), nil, nil, true)
 	manager, _ := NewManager(ManagerConfig{Dir: t.TempDir(), PKIMode: config.PKIModeSharedCA, TLSProvider: provider})
 	key, _ := GenerateTLSKeyWithGoca(config.PKIModeSharedCA, "ca", "org", nil, nil, time.Hour, nil, time.Now())
@@ -742,15 +764,16 @@ func TestManagerInjectedErrors(t *testing.T) {
 		t.Fatal("expected CA load error")
 	}
 	newMintingCAFromPEM = origCA
-	issueOrReuseNodeCert = func(string, *pki.MintingCA, string, string, []string, []net.IP, time.Duration, time.Duration) ([]byte, []byte, error) {
-		return nil, nil, errors.New("issue")
+	loadOrIssueLeaf = func(pki.LeafOptions) (*pki.LeafMaterial, error) {
+		return nil, errors.New("issue")
 	}
 	if err := manager.SetTLSKeyring(kr); err == nil {
 		t.Fatal("expected issue error")
 	}
-	issueOrReuseNodeCert = origIssue
+	loadOrIssueLeaf = origLeaf
+	selfSigned, _ := GenerateTLSKeyWithGoca(config.PKIModeSelfSigned, "self", "org", nil, nil, time.Hour, nil, time.Now())
 	x509KeyPair = func([]byte, []byte) (tls.Certificate, error) { return tls.Certificate{}, errors.New("pair") }
-	if err := manager.SetTLSKeyring(kr); err == nil {
+	if err := manager.SetTLSKeyring(&TLSKeyring{Keys: []*TLSKey{selfSigned}, ActiveKeyID: selfSigned.ID, Term: 1}); err == nil {
 		t.Fatal("expected key pair error")
 	}
 }

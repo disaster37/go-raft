@@ -3,6 +3,7 @@ package raft
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/disaster37/go-raft/internal/fileutil"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/observ"
+	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/storage"
 )
 
@@ -42,17 +44,27 @@ type tombstone struct {
 func (n *Node) DrainForShutdown(ctx context.Context) (mode ShutdownMode, err error) {
 	start := time.Now()
 	defer func() {
-		if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
-			if mode != "" {
-				extended.SetDrainMode(string(mode), time.Since(start).Seconds())
+		label := string(mode)
+		if err != nil {
+			label = "error"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				label = "timeout"
 			}
+		}
+		if label == "" {
+			label = "error"
+		}
+		if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok {
+			extended.SetDrainMode(label, time.Since(start).Seconds())
 		}
 	}()
 	if n.closed.Load() {
 		return "", ErrAlreadyClosed
 	}
+	// Drain is terminal until Close. It must never be reset, otherwise
+	// readiness and membership/rotation transitions can resume after timeout.
 	n.draining.Store(true)
-	defer n.draining.Store(false)
+	n.publishReadiness(false)
 
 	desired, _, err := n.refreshDesiredPeers(ctx)
 	if err != nil {
@@ -65,6 +77,9 @@ func (n *Node) DrainForShutdown(ctx context.Context) (mode ShutdownMode, err err
 	}
 	selfDesired := n.selfInPeers(desired)
 	if selfDesired {
+		if n.IsRemoved() {
+			return ShutdownObservedRemoval, nil
+		}
 		if n.IsLeader() {
 			n.transferLeadershipBounded(ctx, n.cfg.TerminationGracePeriod/2)
 		}
@@ -245,7 +260,7 @@ func (n *Node) cleanRejoinIfTombstoned(ctx context.Context, _ bool) error {
 	if err := keyring.DeleteCache(n.cachePath()); err != nil {
 		return fmt.Errorf("clean rejoin: delete keyring cache: %w", err)
 	}
-	for _, name := range []string{"leaf.pem", "node.crt", "node.key"} {
+	for _, name := range []string{pki.LeafFileName, pki.LegacyCertFileName, pki.LegacyKeyFileName} {
 		if err := os.Remove(filepath.Join(n.tlsDirPath(), name)); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("clean rejoin: remove %s: %w", name, err)
 		}
@@ -298,7 +313,7 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		blockers++
 		return false, nil
 	}
-	if n.keyringManager.InstallError() != "" {
+	if n.effectiveKeyringInstallError() != "" || n.recoveryBlocked() {
 		blockers++
 		return false, nil
 	}
@@ -318,7 +333,8 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		// acknowledgement.
 		return true, nil
 	}
-	if n.autopilot == nil {
+	ap := n.autopilotPtr.Load()
+	if ap == nil {
 		blockers += remote
 		return false, nil
 	}
@@ -327,7 +343,7 @@ func (n *Node) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyring, dig
 		if id == n.nodeID {
 			continue
 		}
-		echo, ok := n.autopilot.InstalledState(id)
+		echo, ok := ap.InstalledState(id)
 		if !ok {
 			blockers++
 			continue

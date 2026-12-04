@@ -1,0 +1,14 @@
+.git
+.opencode
+bin
+out
+coverage.out
+coverage.filtered.out
+coverage-integration*.out
+*.test
+.idea
+.vscode
+*.swp
+*.swo
+*~
+.DS_Store

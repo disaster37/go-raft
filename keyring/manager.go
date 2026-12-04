@@ -20,9 +20,9 @@ import (
 )
 
 var (
-	newMintingCAFromPEM  = pki.NewMintingCAFromPEM
-	issueOrReuseNodeCert = pki.IssueOrReuseNodeCert
-	x509KeyPair          = tls.X509KeyPair
+	newMintingCAFromPEM = pki.NewMintingCAFromPEM
+	loadOrIssueLeaf     = pki.LoadOrIssueLeaf
+	x509KeyPair         = tls.X509KeyPair
 )
 
 // ManagerConfig configures a keyring Manager.
@@ -44,6 +44,9 @@ type ManagerConfig struct {
 	DisconnectOnSwap func()
 	Logger           observ.Logger
 	Metrics          observ.MetricsCollector
+	// ManualCerts disables derived-leaf cache writes; the manual-certificate
+	// FileWatcher owns node.crt/node.key in that mode.
+	ManualCerts bool
 	// Notification runs after a keyring has been durably installed. It is
 	// invoked asynchronously and receives the actual installed state.
 	Notification func(*TLSKeyring)
@@ -160,14 +163,14 @@ func (m *Manager) InstallTLSKeyring(kr *TLSKeyring, opts InstallOptions) (Instal
 	}
 
 	cloned := kr.Clone()
-	view, activeLeaf, err := m.buildView(cloned)
+	view, activeLeaf, leafMaterial, err := m.buildView(cloned)
 	if err != nil {
 		m.recordError(err)
 		return InstallResult{}, err
 	}
 
 	if !opts.SkipCache {
-		if err := m.persist(cloned, activeLeaf); err != nil {
+		if err := m.persist(cloned, activeLeaf, leafMaterial); err != nil {
 			m.recordError(err)
 			return InstallResult{}, err
 		}
@@ -220,17 +223,23 @@ func (m *Manager) recordError(err error) {
 	m.cfg.Logger.Warn("tls keyring installation failed", map[string]any{"error": err.Error()})
 }
 
-func (m *Manager) persist(kr *TLSKeyring, activeLeaf tls.Certificate) error {
-	if m.cfg.Dir != "" {
+func (m *Manager) persist(kr *TLSKeyring, activeLeaf tls.Certificate, leafMaterial *pki.LeafMaterial) error {
+	if m.cfg.Dir != "" && !m.cfg.ManualCerts {
 		if err := fileutil.EnsureDir0700(m.cfg.Dir); err != nil {
 			return err
 		}
-		leafPEM, err := encodeLeafPEM(activeLeaf)
-		if err != nil {
-			return err
-		}
-		if err := fileutil.AtomicWriteFile0600(filepath.Join(m.cfg.Dir, "leaf.pem"), leafPEM); err != nil {
-			return fmt.Errorf("write active leaf: %w", err)
+		if leafMaterial != nil {
+			if err := leafMaterial.Commit(); err != nil {
+				return err
+			}
+		} else {
+			leafPEM, err := encodeLeafPEM(activeLeaf)
+			if err != nil {
+				return err
+			}
+			if err := fileutil.AtomicWriteFile0600(filepath.Join(m.cfg.Dir, pki.LeafFileName), leafPEM); err != nil {
+				return fmt.Errorf("write active leaf: %w", err)
+			}
 		}
 	}
 	if m.cfg.CachePath != "" && m.cfg.ClusterID != "" {
@@ -258,28 +267,33 @@ func encodeLeafPEM(leaf tls.Certificate) ([]byte, error) {
 }
 
 // buildView prepares every presentation leaf and trust root before any side
-// effect. SharedCA leaves are derived per CA; self-signed leaves use the key
-// certificate directly.
-func (m *Manager) buildView(kr *TLSKeyring) (transport.KeyringView, tls.Certificate, error) {
+// effect. SharedCA leaves are derived per CA; self-signed leaves use the
+// selected replicated key directly. The presentation key (the STAGED pending
+// key while staged) owns the leaf.pem cache, not merely ActiveKeyID.
+func (m *Manager) buildView(kr *TLSKeyring) (transport.KeyringView, tls.Certificate, *pki.LeafMaterial, error) {
 	caPool := x509.NewCertPool()
 	selfSigned := make(map[string]string)
 	leaves := make([]transport.KeyringLeaf, 0, len(kr.Keys))
 	presentation := kr.PresentationKey()
 	if presentation == nil {
-		return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("keyring has no presentation key")
+		return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("keyring has no presentation key")
 	}
-	var presentationLeaf tls.Certificate
+	var (
+		presentationLeaf     tls.Certificate
+		presentationMaterial *pki.LeafMaterial
+	)
 	for _, key := range kr.Keys {
 		if key == nil {
 			continue
 		}
-		leaf, err := m.leafForKey(key, kr.ActiveKeyID == key.ID)
+		isPresentation := key.ID == presentation.ID
+		leaf, material, err := m.leafForKey(key, isPresentation)
 		if err != nil {
-			return transport.KeyringView{}, tls.Certificate{}, err
+			return transport.KeyringView{}, tls.Certificate{}, nil, err
 		}
 		parsed, parseErr := pki.ParsePEMCert(key.CertPEM)
 		if parseErr != nil {
-			return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("parse key %q certificate: %w", key.ID, parseErr)
+			return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("parse key %q certificate: %w", key.ID, parseErr)
 		}
 		switch config.PKIMode(key.PKIMode) {
 		case config.PKIModeSelfSigned:
@@ -287,19 +301,20 @@ func (m *Manager) buildView(kr *TLSKeyring) (transport.KeyringView, tls.Certific
 		case config.PKIModeSharedCA:
 			caPool.AddCert(parsed)
 		default:
-			return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("unsupported PKI mode %q", key.PKIMode)
+			return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("unsupported PKI mode %q", key.PKIMode)
 		}
 		leaves = append(leaves, transport.KeyringLeaf{
 			KeyID:   key.ID,
 			PKIMode: key.PKIMode,
 			Cert:    leaf,
 		})
-		if key.ID == presentation.ID {
+		if isPresentation {
 			presentationLeaf = leaf
+			presentationMaterial = material
 		}
 	}
 	if len(presentationLeaf.Certificate) == 0 {
-		return transport.KeyringView{}, tls.Certificate{}, fmt.Errorf("presentation key %q was not prepared", presentation.ID)
+		return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("presentation key %q was not prepared", presentation.ID)
 	}
 	ordered := make([]transport.KeyringLeaf, 0, len(leaves))
 	for _, leaf := range leaves {
@@ -320,51 +335,61 @@ func (m *Manager) buildView(kr *TLSKeyring) (transport.KeyringView, tls.Certific
 		SelfSignedCerts:   selfSigned,
 		SelfSigned:        len(selfSigned) > 0,
 		ClientAuth:        true,
-	}, presentationLeaf, nil
+	}, presentationLeaf, presentationMaterial, nil
 }
 
-func (m *Manager) leafForKey(key *TLSKey, active bool) (tls.Certificate, error) {
+func (m *Manager) leafForKey(key *TLSKey, presentation bool) (tls.Certificate, *pki.LeafMaterial, error) {
 	switch config.PKIMode(key.PKIMode) {
 	case config.PKIModeSelfSigned:
 		leaf, err := m.selfSignedLeaf(key)
 		if err != nil {
-			return tls.Certificate{}, err
+			return tls.Certificate{}, nil, err
 		}
-		return leaf, nil
+		return leaf, nil, nil
 	case config.PKIModeSharedCA:
 		keyPEM, err := m.unseal(key.KeyPEM)
 		if err != nil {
-			return tls.Certificate{}, err
+			return tls.Certificate{}, nil, err
 		}
 		if len(keyPEM) == 0 {
-			return tls.Certificate{}, fmt.Errorf("shared CA key %q has no private key", key.ID)
+			return tls.Certificate{}, nil, fmt.Errorf("shared CA key %q has no private key", key.ID)
 		}
 		ca, err := newMintingCAFromPEM(key.CertPEM, keyPEM, m.cfg.LeafValidity)
 		if err != nil {
-			return tls.Certificate{}, fmt.Errorf("load CA %q: %w", key.ID, err)
+			return tls.Certificate{}, nil, fmt.Errorf("load CA %q: %w", key.ID, err)
 		}
-		var certPEM, leafKeyPEM []byte
-		if active && m.cfg.Dir != "" {
-			certPEM, leafKeyPEM, err = issueOrReuseNodeCert(
-				m.cfg.Dir, ca, m.cfg.NodeCommonName, m.cfg.Organization,
-				m.cfg.DNSNames, m.cfg.IPAddrs, m.cfg.LeafValidity, m.cfg.SafetyMargin,
-			)
-		} else {
-			certPEM, leafKeyPEM, err = ca.IssuePeerCertificate(
-				m.cfg.NodeCommonName, m.cfg.Organization,
-				m.cfg.DNSNames, m.cfg.IPAddrs, m.cfg.LeafValidity,
-			)
+		if presentation && m.cfg.Dir != "" && !m.cfg.ManualCerts {
+			material, leafErr := loadOrIssueLeaf(pki.LeafOptions{
+				Dir:            m.cfg.Dir,
+				Mode:           pki.LeafModeSharedCA,
+				CA:             ca,
+				CommonName:     m.cfg.NodeCommonName,
+				Organization:   m.cfg.Organization,
+				DNSNames:       m.cfg.DNSNames,
+				IPAddrs:        m.cfg.IPAddrs,
+				Validity:       m.cfg.LeafValidity,
+				SafetyMargin:   m.cfg.SafetyMargin,
+				PreserveLegacy: m.cfg.ManualCerts,
+			})
+			if leafErr != nil {
+				return tls.Certificate{}, nil, leafErr
+			}
+			return material.Certificate, material, nil
 		}
+		certPEM, leafKeyPEM, err := ca.IssuePeerCertificate(
+			m.cfg.NodeCommonName, m.cfg.Organization,
+			m.cfg.DNSNames, m.cfg.IPAddrs, m.cfg.LeafValidity,
+		)
 		if err != nil {
-			return tls.Certificate{}, err
+			return tls.Certificate{}, nil, err
 		}
 		leaf, err := x509KeyPair(certPEM, leafKeyPEM)
 		if err != nil {
-			return tls.Certificate{}, fmt.Errorf("parse node leaf for key %q: %w", key.ID, err)
+			return tls.Certificate{}, nil, fmt.Errorf("parse node leaf for key %q: %w", key.ID, err)
 		}
-		return leaf, nil
+		return leaf, nil, nil
 	default:
-		return tls.Certificate{}, fmt.Errorf("unsupported PKI mode %q", key.PKIMode)
+		return tls.Certificate{}, nil, fmt.Errorf("unsupported PKI mode %q", key.PKIMode)
 	}
 }
 
@@ -480,7 +505,8 @@ func (m *Manager) leavesFor(kr *TLSKeyring, active *TLSKey) ([]tls.Certificate, 
 		}
 		return all, nil
 	case config.PKIModeSharedCA:
-		leaf, err := m.leafForKey(active, true)
+		presentation := kr.PresentationKey()
+		leaf, _, err := m.leafForKey(active, presentation != nil && presentation.ID == active.ID)
 		if err != nil {
 			return nil, err
 		}

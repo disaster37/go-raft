@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/disaster37/go-raft/config"
+	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/transport"
 )
 
@@ -156,6 +159,266 @@ func newTestManager(t *testing.T, dir, clusterID string) (*Manager, *transport.D
 	return manager, provider
 }
 
+func sharedCAKeyForTest(t *testing.T, ca *pki.MintingCA, id string) *TLSKey {
+	t.Helper()
+	certPEM, keyPEM, err := ca.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := pki.ParsePEMCert(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &TLSKey{
+		ID:          id,
+		PKIMode:     string(config.PKIModeSharedCA),
+		CertPEM:     certPEM,
+		KeyPEM:      string(keyPEM),
+		CreatedTime: time.Now().UTC(),
+		NotAfter:    cert.NotAfter,
+		IsCA:        true,
+	}
+}
+
+func writeLeafForTest(t *testing.T, dir string, ca *pki.MintingCA) []byte {
+	t.Helper()
+	certPEM, keyPEM, err := ca.IssuePeerCertificate("node", "org", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := append(append([]byte(nil), certPEM...), keyPEM...)
+	if err := os.WriteFile(filepath.Join(dir, pki.LeafFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func assertCachedLeafSignedBy(t *testing.T, dir string, ca *pki.MintingCA) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, pki.LeafFileName))
+	if err != nil {
+		t.Fatalf("read leaf.pem: %v", err)
+	}
+	pair, err := tls.X509KeyPair(raw, raw)
+	if err != nil {
+		t.Fatalf("leaf.pem is not a valid pair: %v", err)
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pki.ReusableNodeCert(cert, ca, "node", nil, nil, time.Minute, time.Now()) {
+		t.Fatal("leaf.pem was not revalidated against the selected keyring CA")
+	}
+}
+
+func assertPresentationSignedBy(t *testing.T, provider *transport.DynamicTLSProvider, ca *pki.MintingCA) {
+	t.Helper()
+	view := provider.CurrentKeyringView()
+	if view == nil || len(view.Presentation.Certificate) == 0 {
+		t.Fatal("provider has no presentation leaf")
+	}
+	cert, err := x509.ParseCertificate(view.Presentation.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pki.ReusableNodeCert(cert, ca, "node", nil, nil, time.Minute, time.Now()) {
+		t.Fatal("provider presentation leaf does not match the selected keyring CA")
+	}
+}
+
+func TestManagerRevalidatesSharedCALeafAgainstSelectedKey(t *testing.T) {
+	dir := t.TempDir()
+	caOld, err := pki.NewMintingCA("old", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caNew, err := pki.NewMintingCA("new", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := sharedCAKeyForTest(t, caOld, "old")
+	newKey := sharedCAKeyForTest(t, caNew, "new")
+
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer leaf, older cache: the selected keyring is authoritative and the
+	// leaf is reissued from the old CA.
+	writeLeafForTest(t, dir, caNew)
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{oldKey}, ActiveKeyID: oldKey.ID, Term: 1}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatalf("install older cache: %v", err)
+	}
+	assertCachedLeafSignedBy(t, dir, caOld)
+	assertPresentationSignedBy(t, provider, caOld)
+
+	// Older leaf, newer cache: again the selected keyring wins.
+	writeLeafForTest(t, dir, caOld)
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{newKey}, ActiveKeyID: newKey.ID, Term: 2}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatalf("install newer cache: %v", err)
+	}
+	assertCachedLeafSignedBy(t, dir, caNew)
+	assertPresentationSignedBy(t, provider, caNew)
+
+	// STAGED: presentation is the pending key, not merely ActiveKeyID. An
+	// old-active leaf in the cache must be replaced by a pending-key leaf.
+	writeLeafForTest(t, dir, caOld)
+	staged := &TLSKeyring{
+		Keys:        []*TLSKey{oldKey.CloneKey(), newKey.CloneKey()},
+		ActiveKeyID: oldKey.ID,
+		Term:        3,
+	}
+	if _, err := manager.InstallTLSKeyring(staged, InstallOptions{Source: "test"}); err != nil {
+		t.Fatalf("install staged: %v", err)
+	}
+	view := provider.CurrentKeyringView()
+	if view == nil || view.PresentationKeyID != newKey.ID {
+		t.Fatalf("presentation = %+v, want pending key", view)
+	}
+	assertCachedLeafSignedBy(t, dir, caNew)
+	assertPresentationSignedBy(t, provider, caNew)
+
+	// Restarting over the same staged keyring reuses the pending leaf.
+	restartedProvider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	restarted, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    restartedProvider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.InstallTLSKeyring(staged.Clone(), InstallOptions{Source: "restart"}); err != nil {
+		t.Fatalf("staged restart: %v", err)
+	}
+	assertCachedLeafSignedBy(t, dir, caNew)
+	if view := restartedProvider.CurrentKeyringView(); view == nil || view.PresentationKeyID != newKey.ID {
+		t.Fatalf("restarted presentation = %+v", view)
+	}
+}
+
+func TestManagerPreservesOldViewAndRejectsPrunedTrust(t *testing.T) {
+	dir := t.TempDir()
+	caOld, err := pki.NewMintingCA("old", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caNew, err := pki.NewMintingCA("new", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		Generation:     1,
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := sharedCAKeyForTest(t, caOld, "old")
+	newKey := sharedCAKeyForTest(t, caNew, "new")
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{oldKey}, ActiveKeyID: oldKey.ID, Term: 1}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	oldView := provider.CurrentKeyringView()
+	if oldView == nil {
+		t.Fatal("old view missing")
+	}
+	oldCert, err := x509.ParseCertificate(oldView.Presentation.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{newKey}, ActiveKeyID: newKey.ID, Term: 2}, InstallOptions{Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	newView := provider.CurrentKeyringView()
+	if newView == nil {
+		t.Fatal("new view missing")
+	}
+	newCert, err := x509.ParseCertificate(newView.Presentation.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The old view remains usable for its own trust root.
+	if _, err := oldCert.Verify(x509.VerifyOptions{Roots: oldView.CAPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
+		t.Fatalf("old view no longer verifies old trust: %v", err)
+	}
+	// Pruned trust is not silently accepted.
+	if _, err := newCert.Verify(x509.VerifyOptions{Roots: oldView.CAPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {
+		t.Fatal("pruned trust accepted the new certificate")
+	}
+}
+
+func TestManagerManualCertsPreserveLegacyFiles(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := pki.NewMintingCA("ca", "org", 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := ca.IssuePeerCertificate("node", "org", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, pki.LegacyCertFileName)
+	keyPath := filepath.Join(dir, pki.LegacyKeyFileName)
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider := transport.NewDynamicTLSProvider(tls.Certificate{}, nil, nil, true)
+	manager, err := NewManager(ManagerConfig{
+		Dir:            dir,
+		CachePath:      filepath.Join(dir, CacheFileName),
+		ClusterID:      "cluster",
+		PKIMode:        config.PKIModeSharedCA,
+		NodeCommonName: "node",
+		Organization:   "org",
+		TLSProvider:    provider,
+		ManualCerts:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sharedCAKeyForTest(t, ca, "ca")
+	if _, err := manager.InstallTLSKeyring(&TLSKeyring{Keys: []*TLSKey{key}, ActiveKeyID: key.ID, Term: 1}, InstallOptions{Source: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(certPath); err != nil || !bytes.Equal(got, certPEM) {
+		t.Fatalf("manual node.crt changed: err=%v", err)
+	}
+	if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, keyPEM) {
+		t.Fatalf("manual node.key changed: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, pki.LeafFileName)); !os.IsNotExist(err) {
+		t.Fatalf("manual mode wrote leaf.pem: %v", err)
+	}
+}
+
 func TestManagerNonRegressingInstall(t *testing.T) {
 	dir := t.TempDir()
 	manager, provider := newTestManager(t, dir, "cluster")
@@ -288,6 +551,12 @@ func (g *recordingGate) KeyringInstalled(context.Context, *TLSKeyring, string) (
 	return g.allowed, nil
 }
 
+func (g *recordingGate) callCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
+}
+
 // The staged recovery bundle must be published while the gate is still
 // blocked: a node restarting mid-rotation can only obtain the dual-trust
 // STAGED view from the published bundle, and it needs that view before it can
@@ -400,6 +669,327 @@ func TestPhasedRotatorStagedPublishFailureRetriesAndBlocksActivation(t *testing.
 // not slice position: a reordered otherwise-identical keyring passes digest
 // validation (the digest sorts keys by ID) and must not flip STAGED to
 // ACTIVE_DUAL or change which key presents.
+func stableKeyringForTest(t *testing.T, created time.Time) *TLSKeyring {
+	t.Helper()
+	key := selfSignedKey(t, "stable", created)
+	return &TLSKeyring{Keys: []*TLSKey{key}, ActiveKeyID: key.ID, Term: 1, AppliedIndex: 1}
+}
+
+func activeDualKeyringForTest(t *testing.T, created time.Time) *TLSKeyring {
+	t.Helper()
+	oldKey := selfSignedKey(t, "old", created)
+	newKey := selfSignedKey(t, "new", created)
+	oldKey.AppliedIndex = 5
+	newKey.AppliedIndex = 8
+	return &TLSKeyring{Keys: []*TLSKey{oldKey, newKey}, ActiveKeyID: newKey.ID, Term: 3, AppliedIndex: 8}
+}
+
+// The committed STAGED keyring is re-read by exact index and published before
+// the rotator returns, without consulting the installation gate.
+func TestPhasedRotatorPublishesExactCommittedStagedBeforeGate(t *testing.T) {
+	now := time.Now().UTC()
+	applier := &fakeApplier{leader: true, kr: stableKeyringForTest(t, now.Add(-2*time.Hour))}
+	gate := &recordingGate{allowed: false}
+	var published *TLSKeyring
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  500 * time.Millisecond,
+		Applier:        applier,
+		Gate:           gate,
+		NowFunc:        func() time.Time { return now },
+		BeforeActivate: func(_ context.Context, kr *TLSKeyring) error {
+			published = kr.Clone()
+			return nil
+		},
+	})
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	committed := applier.kr
+	if committed == nil || committed.Phase() != PhaseStaged || committed.AppliedIndex == 0 {
+		t.Fatalf("committed keyring = %+v", committed)
+	}
+	if published == nil {
+		t.Fatal("STAGED bundle was not published during the staging transition")
+	}
+	if published.Term != committed.Term || published.AppliedIndex != committed.AppliedIndex {
+		t.Fatalf("published term/index = %d/%d, committed = %d/%d", published.Term, published.AppliedIndex, committed.Term, committed.AppliedIndex)
+	}
+	if gate.callCount() != 0 {
+		t.Fatalf("gate consulted during staging: %d", gate.callCount())
+	}
+}
+
+// A failed STAGED publication retains committed STAGED and retries from the
+// exact committed state on the next tick.
+func TestPhasedRotatorStagedPublicationFailureRetriesCommittedState(t *testing.T) {
+	now := time.Now().UTC()
+	applier := &fakeApplier{leader: true, kr: stableKeyringForTest(t, now.Add(-2*time.Hour))}
+	gate := &recordingGate{allowed: false}
+	publishes := 0
+	var publishedIndex uint64
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  500 * time.Millisecond,
+		Applier:        applier,
+		Gate:           gate,
+		NowFunc:        func() time.Time { return now },
+		BeforeActivate: func(_ context.Context, kr *TLSKeyring) error {
+			publishes++
+			publishedIndex = kr.AppliedIndex
+			if publishes == 1 {
+				return fmt.Errorf("store outage")
+			}
+			return nil
+		},
+	})
+	if _, err := rotator.RotateOnce(context.Background()); err == nil {
+		t.Fatal("expected the staging publication failure to surface")
+	}
+	staged := applier.kr
+	if staged == nil || staged.Phase() != PhaseStaged || staged.AppliedIndex == 0 {
+		t.Fatalf("STAGED was not retained: %+v", staged)
+	}
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if publishedIndex != staged.AppliedIndex {
+		t.Fatalf("retry published index %d, want committed %d", publishedIndex, staged.AppliedIndex)
+	}
+	if publishes != 2 {
+		t.Fatalf("publishes = %d", publishes)
+	}
+	if applier.kr.Phase() != PhaseStaged {
+		t.Fatalf("blocked gate advanced phase to %s", applier.kr.Phase())
+	}
+}
+
+// Settled publication failures do not roll back a committed prune; the next
+// tick reconciles the committed STABLE bundle, and a failure blocks another
+// rotation until it recovers.
+func TestPhasedRotatorSettledPublicationRetriesAndBlocksRotation(t *testing.T) {
+	now := time.Now().UTC()
+	applier := &fakeApplier{leader: true, kr: activeDualKeyringForTest(t, now)}
+	gate := &recordingGate{allowed: true}
+	publishes := 0
+	fail := true
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  500 * time.Millisecond,
+		Applier:        applier,
+		Gate:           gate,
+		NowFunc:        func() time.Time { return now },
+		AfterPrune: func(context.Context, *TLSKeyring) error {
+			publishes++
+			if fail {
+				return fmt.Errorf("store outage")
+			}
+			return nil
+		},
+	})
+	if _, err := rotator.RotateOnce(context.Background()); err == nil {
+		t.Fatal("expected the settled publication failure")
+	}
+	pruned := applier.kr
+	if pruned == nil || pruned.Term != 4 || pruned.Phase() != PhaseStable || len(pruned.Keys) != 1 {
+		t.Fatalf("prune was rolled back or not committed: %+v", pruned)
+	}
+	fail = false
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("settled reconciliation: %v", err)
+	}
+	if publishes != 2 {
+		t.Fatalf("publishes = %d", publishes)
+	}
+
+	// A restarted/new leader must reconcile the committed STABLE bundle before
+	// starting another rotation.
+	fail = true
+	later := now.Add(2 * time.Hour)
+	newLeader := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  500 * time.Millisecond,
+		Applier:        applier,
+		Gate:           gate,
+		NowFunc:        func() time.Time { return later },
+		AfterPrune: func(context.Context, *TLSKeyring) error {
+			publishes++
+			if fail {
+				return fmt.Errorf("store outage")
+			}
+			return nil
+		},
+	})
+	if _, err := newLeader.RotateOnce(context.Background()); err == nil {
+		t.Fatal("expected reconciliation failure to block rotation")
+	}
+	if applier.kr.Term != 4 || len(applier.kr.Keys) != 1 {
+		t.Fatalf("rotation started despite unpublished settled state: %+v", applier.kr)
+	}
+	fail = false
+	if _, err := newLeader.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("reconcile then rotate: %v", err)
+	}
+	if applier.kr.Term != 5 || len(applier.kr.Keys) != 2 {
+		t.Fatalf("rotation did not start after recovery: %+v", applier.kr)
+	}
+}
+
+func TestPhasedRotatorPublicationContextIsBounded(t *testing.T) {
+	applier := &fakeApplier{leader: true, kr: stagedKeyringForTest(t)}
+	gate := &recordingGate{allowed: false}
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  25 * time.Millisecond,
+		Applier:        applier,
+		Gate:           gate,
+		BeforeActivate: func(ctx context.Context, _ *TLSKeyring) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	start := time.Now()
+	if _, err := rotator.RotateOnce(context.Background()); err == nil {
+		t.Fatal("expected a bounded publication timeout")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("publication was not bounded: %s", elapsed)
+	}
+	if applier.kr.Phase() != PhaseStaged {
+		t.Fatalf("bounded publication failure changed phase: %s", applier.kr.Phase())
+	}
+}
+
+// A new leader reconciliation republishes the committed settled bundle even
+// though the previous leader already published the same digest.
+func TestPhasedRotatorNewLeaderRepublishesSettled(t *testing.T) {
+	now := time.Now().UTC()
+	applier := &fakeApplier{leader: true, kr: stableKeyringForTest(t, now)}
+	publishes := 0
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  500 * time.Millisecond,
+		Applier:        applier,
+		NowFunc:        func() time.Time { return now },
+		AfterPrune: func(context.Context, *TLSKeyring) error {
+			publishes++
+			return nil
+		},
+	})
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if publishes != 1 {
+		t.Fatalf("equal settled digest republished: %d", publishes)
+	}
+	applier.leader = false
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	applier.leader = true
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if publishes != 2 {
+		t.Fatalf("new leader did not reconcile settled bundle: %d", publishes)
+	}
+}
+
+func TestPhasedRotatorStopsTransitionsWhileDraining(t *testing.T) {
+	now := time.Now().UTC()
+	applier := &fakeApplier{leader: true, kr: stableKeyringForTest(t, now.Add(-2*time.Hour))}
+	draining := false
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: time.Hour,
+		CheckInterval:  time.Millisecond,
+		Applier:        applier,
+		NowFunc:        func() time.Time { return now },
+		IsDraining:     func() bool { return draining },
+	})
+	draining = true
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rotator.CheckCommitted(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if applier.kr.Term != 1 || len(applier.kr.Keys) != 1 {
+		t.Fatalf("rotation transitioned while draining: %+v", applier.kr)
+	}
+}
+
+// A post-prune snapshot failure must not roll back the committed STABLE
+// keyring or prevent settled publication. Snapshot errors are diagnostic.
+func TestPhasedRotatorSnapshotFailureDoesNotRollback(t *testing.T) {
+	applier := &fakeApplier{leader: true, kr: activeDualKeyringForTest(t, time.Now().UTC().Add(-2*time.Hour))}
+	gate := &recordingGate{allowed: true}
+	published := 0
+	rotator := NewPhasedRotator(RotatorConfig{
+		PKIMode:        config.PKIModeSelfSigned,
+		CommonName:     "node",
+		Organization:   "org",
+		Validity:       time.Hour,
+		RotationPeriod: 1000 * time.Hour,
+		CheckInterval:  time.Second,
+		Applier:        applier,
+		Gate:           gate,
+		AfterPrune: func(context.Context, *TLSKeyring) error {
+			published++
+			return nil
+		},
+		SnapshotNow: func() error { return errors.New("snapshot unavailable") },
+	})
+	before := applier.kr.Term
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if applier.kr.Term != before+1 || len(applier.kr.Keys) != 1 {
+		t.Fatalf("snapshot failure rolled back the committed prune: %+v", applier.kr)
+	}
+	if published != 1 {
+		t.Fatalf("settled publication count = %d", published)
+	}
+	// The next stable tick reconciles the settled digest and does not retry
+	// publication merely because the snapshot failed.
+	if _, err := rotator.RotateOnce(context.Background()); err != nil {
+		t.Fatalf("repeat stable tick: %v", err)
+	}
+	if published != 1 || applier.kr.Term != before+1 {
+		t.Fatalf("snapshot failure affected later reconciliation: publishes=%d term=%d", published, applier.kr.Term)
+	}
+}
+
 func TestPhaseAndPresentationAreOrderInsensitive(t *testing.T) {
 	now := time.Now().UTC()
 	oldKey := selfSignedKey(t, "old", now)

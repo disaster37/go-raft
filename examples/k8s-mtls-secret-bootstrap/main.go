@@ -44,6 +44,9 @@ func main() {
 	cfg.Discovery.HeadlessService = headless
 	cfg.Discovery.Namespace = namespace
 	cfg.TLS.Enabled = true
+	// New installations choose self-signed explicitly. Existing SharedCA
+	// clusters must keep config.PKIModeSharedCA until migrated.
+	cfg.TLS.PKIMode = config.PKIModeSelfSigned
 	cfg.TLS.CASecret = "raft-ca"
 	cfg.TLS.AllowAutoCAMultiNode = true
 	config.ApplyDefaults(&cfg)
@@ -57,9 +60,10 @@ func main() {
 		SecretName:   cfg.TLS.CASecret,
 		CACommonName: "raft-ca",
 		Organization: "raft",
-		CAValidity:   10 * 365 * 24 * time.Hour,
-		PollTimeout:  cfg.TLS.SecretPollTimeout,
-		PKIMode:      cfg.TLS.PKIMode,
+		// goca clamps CA validity to 10 years; use the effective value.
+		CAValidity:  10 * 365 * 24 * time.Hour,
+		PollTimeout: cfg.TLS.SecretPollTimeout,
+		PKIMode:     cfg.TLS.PKIMode,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/disaster37/go-raft/discovery"
 	"github.com/disaster37/go-raft/keyring"
+	"github.com/disaster37/go-raft/observ"
 )
 
 // AddVoter adds a voting member. Leader-only.
@@ -253,11 +254,12 @@ func (n *Node) ensureRemovalSafe(configuration hraft.Configuration, target hraft
 			healthy++
 			continue
 		}
-		if n.autopilot == nil {
+		ap := n.autopilotPtr.Load()
+		if ap == nil {
 			healthy++
 			continue
 		}
-		state, ok := n.autopilot.GetFollowerState(srv.ID)
+		state, ok := ap.GetFollowerState(srv.ID)
 		if ok && state.Healthy {
 			healthy++
 		}
@@ -301,6 +303,9 @@ func (n *Node) startJoinLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			leader := n.IsLeader()
+			if leader != wasLeader {
+				n.requestReadinessUpdate()
+			}
 			acquired := leader && !wasLeader
 			wasLeader = leader
 			if !leader || n.draining.Load() {
@@ -375,6 +380,9 @@ func (n *Node) startRemovedChecker(ctx context.Context) {
 				continue
 			}
 			if n.wasMember.Load() && n.IsRemoved() && !n.removed.Swap(true) {
+				if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok && !n.draining.Load() {
+					extended.SetDrainMode(string(ShutdownObservedRemoval), 0)
+				}
 				n.logger.Warn("node removed from cluster", map[string]any{"node_id": n.nodeID})
 				if err := n.persistTombstone(); err != nil {
 					n.logger.Warn("persist removal tombstone failed", map[string]any{"error": err.Error()})

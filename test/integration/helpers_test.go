@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	raft "github.com/disaster37/go-raft"
@@ -35,6 +36,9 @@ type testNode struct {
 	listener net.Listener
 	cfg      *config.Config
 	opts     raft.NodeOptions
+	logs     *safeBuffer
+	metrics  *observ.PrometheusMetrics
+	registry *prometheus.Registry
 }
 
 func discardLogger() observ.Logger {
@@ -109,7 +113,9 @@ func newTestClusterWithConfig(t *testing.T, count, startCount int, tlsEnabled, r
 		cfg.TLS.Validity = time.Hour
 		cfg.TLS.SafetyMargin = time.Minute
 
-		opts := raft.NodeOptions{CustomListener: listeners[i], Logger: discardLogger()}
+		logger, logs := newCaptureLogger()
+		metrics, registry := newNodeMetricsAndRegistry()
+		opts := raft.NodeOptions{CustomListener: listeners[i], Logger: logger, Metrics: metrics}
 		if tlsEnabled {
 			leafCert, leafKey, err := ca.IssuePeerCertificate(nodeID(i), "test-org", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
 			if err != nil {
@@ -137,7 +143,7 @@ func newTestClusterWithConfig(t *testing.T, count, startCount int, tlsEnabled, r
 		if err != nil {
 			t.Fatalf("NewNode %d: %v", i, err)
 		}
-		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts}
+		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
 		if i < startCount {
 			if err := node.Start(ctx); err != nil {
 				t.Fatalf("Start %d: %v", i, err)
@@ -276,9 +282,12 @@ func newSelfSignedClusterWithConfig(t *testing.T, count int, wrap func(i int, ln
 		if wrap != nil {
 			ln = wrap(i, ln)
 		}
+		logger, logs := newCaptureLogger()
+		metrics, registry := newNodeMetricsAndRegistry()
 		opts := raft.NodeOptions{
 			CustomListener: ln,
-			Logger:         discardLogger(),
+			Logger:         logger,
+			Metrics:        metrics,
 			BootstrapProvider: &staticBootstrapProvider{mat: &pki.BootstrapMaterial{
 				CACertPEM:   sharedKey.CertPEM,
 				CAKeyPEM:    []byte(sharedKey.KeyPEM),
@@ -296,7 +305,7 @@ func newSelfSignedClusterWithConfig(t *testing.T, count int, wrap func(i int, ln
 		if err := node.Start(ctx); err != nil {
 			t.Fatalf("Start %d: %v", i, err)
 		}
-		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: ln, cfg: &cfg, opts: opts}
+		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: ln, cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
 	}
 	t.Cleanup(func() {
 		for _, n := range nodes {
