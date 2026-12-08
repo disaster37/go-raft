@@ -268,7 +268,7 @@ func TestCleanRejoinRejectsUnrelatedTombstone(t *testing.T) {
 	if err := os.WriteFile(sentinel, []byte("state"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.persistTombstone(); err != nil {
+	if err := n.persistTombstone(1); err != nil {
 		t.Fatal(err)
 	}
 	// Tamper with the cluster identity.

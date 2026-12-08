@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -703,4 +704,90 @@ func (g *additionGate) KeyringInstalled(ctx context.Context, kr *keyring.TLSKeyr
 		return false, nil
 	}
 	return g.real.KeyringInstalled(ctx, kr, digest)
+}
+
+type drainResult struct {
+	mode raft.ShutdownMode
+	err  error
+}
+
+func startDrainAsync(n *testNode, timeout time.Duration) <-chan drainResult {
+	result := make(chan drainResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		mode, err := n.node.DrainForShutdown(ctx)
+		result <- drainResult{mode: mode, err: err}
+	}()
+	return result
+}
+
+func awaitDrain(t *testing.T, n *testNode, result <-chan drainResult, timeout time.Duration) drainResult {
+	t.Helper()
+	select {
+	case got := <-result:
+		return got
+	case <-time.After(timeout):
+		t.Fatalf("drain %s did not return", n.node.NodeID())
+		return drainResult{}
+	}
+}
+
+func waitDrainStarted(t *testing.T, n *testNode) {
+	t.Helper()
+	waitMetric(t, n.registry, "raft_ready", nil, 0, 5*time.Second)
+}
+
+func tombstoneIndex(t *testing.T, n *testNode) uint64 {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(n.dir, "removed.json"))
+	if err != nil {
+		t.Fatalf("read tombstone for %s: %v", n.addr, err)
+	}
+	var stored struct {
+		RemovalIndex uint64 `json:"removal_index"`
+	}
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatalf("decode tombstone for %s: %v", n.addr, err)
+	}
+	return stored.RemovalIndex
+}
+
+func committedConfiguration(t *testing.T, n *testNode, timeout time.Duration) (hraft.Configuration, uint64) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var (
+		last      hraft.Configuration
+		lastIndex uint64
+	)
+	for time.Now().Before(deadline) {
+		configuration, index, available := n.node.CommittedConfiguration()
+		last, lastIndex = configuration, index
+		if available {
+			return configuration, index
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("node %s did not expose a committed configuration: %+v index=%d", n.addr, last, lastIndex)
+	return last, lastIndex
+}
+
+// startTask4JoinPaused forms the initial cluster manually so tests can control
+// membership mutations while the background join loop is effectively paused.
+func startTask4JoinPaused(t *testing.T, nodes []*testNode, source *dynamicDesired, peers []discovery.Peer) string {
+	t.Helper()
+	source.setPeers(peers...)
+	startTestNode(t, nodes[0])
+	waitClusterReady(t, nodes[:1], 30*time.Second)
+	clusterID := readClusterID(t, nodes[0])
+	for i := 1; i < len(nodes); i++ {
+		startTestNode(t, nodes[i])
+		if err := nodes[0].node.AddVoter(nodeID(i), nodes[i].addr, 10*time.Second); err != nil {
+			t.Fatalf("add voter %d: %v", i, err)
+		}
+	}
+	waitNodeConfiguration(t, nodes, len(nodes), 30*time.Second)
+	waitClusterReady(t, nodes, 60*time.Second)
+	assertConverged(t, nodes, peers, clusterID, 60*time.Second)
+	return clusterID
 }

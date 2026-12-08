@@ -133,6 +133,8 @@ type Node struct {
 	recoveryError        string
 
 	clusterTransitionMu sync.Mutex
+	committedConfig     committedConfigurationCache
+	lastDesiredReap     time.Time
 }
 
 // NewNode constructs a Node. Start must be called to open storage and start
@@ -440,12 +442,15 @@ func (n *Node) Start(ctx context.Context) (err error) {
 	n.raft = r
 
 	autopilotCfg := n.cfg.Autopilot
+	var ap *autopilot.Autopilot
 	if n.desired != nil {
-		// Live desired membership is the only authority in StatefulSet
-		// deployments; autopilot keeps health/metrics only.
-		autopilotCfg.CleanupDeadServers = false
+		// Desired-aware reaping is the only managed dead-server path. The Node
+		// handler owns freshness, ordering, quorum, and committed evidence.
+		autopilotCfg.DeadServerLastContactThreshold = desiredPeerReapThreshold(n.cfg)
+		ap = autopilot.NewWithDeadServerHandler(autopilotCfg, r, nodeID, r.LeaderCh(), n.logger, n.metrics, n.reapDesiredDeadServers)
+	} else {
+		ap = autopilot.New(autopilotCfg, r, nodeID, r.LeaderCh(), n.logger, n.metrics)
 	}
-	ap := autopilot.New(autopilotCfg, r, nodeID, r.LeaderCh(), n.logger, n.metrics)
 	n.autopilotPtr.Store(ap)
 	n.wg.Add(1)
 	go func() {
@@ -933,28 +938,34 @@ func (n *Node) waitFor(ctx context.Context, label string, ready func() bool) err
 // IsLeader reports whether this node is the Raft leader.
 func (n *Node) IsLeader() bool { return n.raft != nil && n.raft.State() == hraft.Leader }
 
-// IsVoter reports whether this node is a voting member.
+// IsVoter reports whether this node is a voting member. A compacted committed
+// view falls back to the latest configuration for readiness liveness only;
+// removal and mutation decisions never use that fallback.
 func (n *Node) IsVoter() bool {
-	cfg, err := n.GetConfiguration()
-	if err != nil {
-		return false
-	}
-	for _, srv := range cfg.Servers {
-		if string(srv.ID) == n.nodeID && srv.Suffrage == hraft.Voter {
-			return true
-		}
-	}
-	return false
+	return n.localMembership(hraft.Voter)
 }
 
-// IsNonVoter reports whether this node is a non-voting member.
+// IsNonVoter reports whether this node is a non-voting member. A compacted
+// committed view falls back to the latest configuration for readiness liveness
+// only; removal and mutation decisions never use that fallback.
 func (n *Node) IsNonVoter() bool {
-	cfg, err := n.GetConfiguration()
-	if err != nil {
-		return false
+	return n.localMembership(hraft.Nonvoter)
+}
+
+func (n *Node) localMembership(suffrage hraft.ServerSuffrage) bool {
+	cfg, _, available := n.CommittedConfiguration()
+	if !available {
+		// A snapshot-restored node can retain no configuration log entry.
+		// Positive local membership must remain observable for readiness, but
+		// absence must never be inferred from this fallback.
+		latest, err := n.GetConfiguration()
+		if err != nil {
+			return false
+		}
+		cfg = latest
 	}
 	for _, srv := range cfg.Servers {
-		if string(srv.ID) == n.nodeID && srv.Suffrage == hraft.Nonvoter {
+		if string(srv.ID) == n.nodeID && srv.Suffrage == suffrage {
 			return true
 		}
 	}
@@ -964,18 +975,11 @@ func (n *Node) IsNonVoter() bool {
 // IsStarted reports whether the node has joined the cluster.
 func (n *Node) IsStarted() bool { return n.IsLeader() || n.IsVoter() || n.IsNonVoter() }
 
-// IsRemoved reports whether this node is absent from the configuration.
+// IsRemoved reports whether this node is absent from the committed
+// configuration. An unavailable committed view is never treated as removal.
 func (n *Node) IsRemoved() bool {
-	cfg, err := n.GetConfiguration()
-	if err != nil {
-		return false
-	}
-	for _, srv := range cfg.Servers {
-		if string(srv.ID) == n.nodeID {
-			return false
-		}
-	}
-	return true
+	_, removed, available := n.committedSelfRemoval()
+	return available && removed
 }
 
 // IsCleanState reports whether the node is a converged, ready cluster member.

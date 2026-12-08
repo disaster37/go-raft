@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	hraft "github.com/hashicorp/raft"
+
 	raft "github.com/disaster37/go-raft"
 	"github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/discovery"
@@ -140,50 +142,127 @@ func TestTask4DrainTimeoutLeavesConfigurationAndState(t *testing.T) {
 	assertConverged(t, nodes, peersFor(nodes), clusterID, 60*time.Second)
 }
 
-// Task 4 item 8: a leader that is no longer desired removes itself without a
-// prior leadership transfer, then the remaining voters elect a new leader.
-func TestTask4LeaderSelfRemovalWithoutTransfer(t *testing.T) {
-	nodes, _, source := newTask4Cluster(t, config.PKIModeSharedCA, config.StorageBackendRaftBoltDB, 3, true, func(i int, cfg *config.Config, _ *raft.NodeOptions) {
+// Issue #4 regression: a leader that is no longer desired must transfer to a
+// healthy desired voter. The survivor commits the removal; the draining node
+// never removes itself.
+func TestTask4DrainingLeaderTransfersToDesiredSurvivor(t *testing.T) {
+	nodes, _, source := newTask4Cluster(t, config.PKIModeSharedCA, config.StorageBackendRaftBoltDB, 3, true, func(_ int, cfg *config.Config, _ *raft.NodeOptions) {
 		cfg.Join.Interval = time.Hour
 		cfg.TLS.KeyringRotationEnabled = false
 		cfg.SnapshotInterval = time.Hour
 		cfg.SnapshotThreshold = 1 << 20
 	})
+	clusterID := startTask4JoinPaused(t, nodes, source, peersFor(nodes))
+	if leader := leaderOf(t, nodes); leader != nodes[2] {
+		transferLeadershipTo(t, leader, nodes[2], nodeID(2))
+	}
+	target := nodes[2]
+	remaining := []*testNode{nodes[0], nodes[1]}
+	remainingPeers := []discovery.Peer{peerForNode(0, nodes[0]), peerForNode(1, nodes[1])}
+	source.setPeers(remainingPeers...)
 
-	startTestNode(t, nodes[0])
-	waitClusterReady(t, nodes[:1], 30*time.Second)
-	clusterID := readClusterID(t, nodes[0])
-	leader := nodes[0]
-	for i := 1; i < 3; i++ {
-		startTestNode(t, nodes[i])
-		if err := leader.node.AddVoter(nodeID(i), nodes[i].addr, 10*time.Second); err != nil {
-			t.Fatalf("add voter %d: %v", i, err)
+	transfersBefore := metricValue(t, target.registry, "raft_leadership_transfers_total", nil)
+	result := startDrainAsync(target, 30*time.Second)
+	waitDrainStarted(t, target)
+
+	survivor := waitForAnotherLeader(t, nodes, target)
+	if survivor == target {
+		t.Fatal("draining leader did not transfer leadership")
+	}
+	_, _, removed, err := survivor.node.ReconcileMembership(remainingPeers, 10*time.Second)
+	if err != nil {
+		t.Fatalf("survivor reconcile: %v", err)
+	}
+	if len(removed) != 1 || removed[0] != nodeID(2) {
+		t.Fatalf("survivor removed %v, want [%s]", removed, nodeID(2))
+	}
+
+	got := awaitDrain(t, target, result, 20*time.Second)
+	if got.err != nil || got.mode != raft.ShutdownScaleDown {
+		t.Fatalf("drain mode=%q err=%v", got.mode, got.err)
+	}
+	if target.node.IsLeader() {
+		t.Fatal("draining node remained leader")
+	}
+	waitForTombstone(t, target, 5*time.Second)
+	if transfers := metricValue(t, target.registry, "raft_leadership_transfers_total", nil); transfers <= transfersBefore {
+		t.Fatalf("draining leader did not record a leadership transfer: %v -> %v", transfersBefore, transfers)
+	}
+	configuration, configurationIndex := committedConfiguration(t, target, 10*time.Second)
+	if configurationIncludesID(configuration, nodeID(2)) {
+		t.Fatalf("committed configuration still includes the departed node: %+v", configuration.Servers)
+	}
+	if index := tombstoneIndex(t, target); index != configurationIndex {
+		t.Fatalf("tombstone index = %d, committed configuration index = %d", index, configurationIndex)
+	}
+	waitNodeConfiguration(t, remaining, 2, 30*time.Second)
+	assertConverged(t, remaining, remainingPeers, clusterID, 60*time.Second)
+	closeNode(t, target)
+}
+
+// Issue #4 regression: a follower elected while already draining must transfer
+// back to a desired survivor and wait for that survivor to commit the removal.
+func TestTask4FollowerElectedMidDrainDoesNotSelfRemove(t *testing.T) {
+	nodes, _, source := newTask4Cluster(t, config.PKIModeSharedCA, config.StorageBackendRaftBoltDB, 3, true, func(_ int, cfg *config.Config, _ *raft.NodeOptions) {
+		cfg.Join.Interval = time.Hour
+		cfg.TLS.KeyringRotationEnabled = false
+		cfg.SnapshotInterval = time.Hour
+		cfg.SnapshotThreshold = 1 << 20
+	})
+	clusterID := startTask4JoinPaused(t, nodes, source, peersFor(nodes))
+	target := nodes[2]
+	if target.node.IsLeader() {
+		transferLeadershipTo(t, target, nodes[0], nodeID(0))
+	}
+	remaining := []*testNode{nodes[0], nodes[1]}
+	remainingPeers := []discovery.Peer{peerForNode(0, nodes[0]), peerForNode(1, nodes[1])}
+	source.setPeers(remainingPeers...)
+
+	result := startDrainAsync(target, 30*time.Second)
+	waitDrainStarted(t, target)
+
+	leader := leaderOf(t, remaining)
+	transferLeadershipTo(t, leader, target, nodeID(2))
+	if !target.node.IsLeader() {
+		t.Fatal("target was not forced into leadership during drain")
+	}
+	waitForAnotherLeader(t, remaining, target)
+	if target.node.IsLeader() {
+		t.Fatal("draining leader did not transfer back to a desired survivor")
+	}
+	survivor := leaderOf(t, remaining)
+	_, _, removed, err := survivor.node.ReconcileMembership(remainingPeers, 10*time.Second)
+	if err != nil {
+		t.Fatalf("survivor reconcile: %v", err)
+	}
+	if len(removed) != 1 || removed[0] != nodeID(2) {
+		t.Fatalf("survivor removed %v, want [%s]", removed, nodeID(2))
+	}
+
+	got := awaitDrain(t, target, result, 20*time.Second)
+	if got.err != nil || got.mode != raft.ShutdownScaleDown {
+		t.Fatalf("drain mode=%q err=%v", got.mode, got.err)
+	}
+	waitForTombstone(t, target, 5*time.Second)
+	configuration, configurationIndex := committedConfiguration(t, target, 10*time.Second)
+	if configurationIncludesID(configuration, nodeID(2)) {
+		t.Fatalf("committed configuration still includes the departed node: %+v", configuration.Servers)
+	}
+	if index := tombstoneIndex(t, target); index != configurationIndex {
+		t.Fatalf("tombstone index = %d, committed configuration index = %d", index, configurationIndex)
+	}
+	waitNodeConfiguration(t, remaining, 2, 30*time.Second)
+	assertConverged(t, remaining, remainingPeers, clusterID, 60*time.Second)
+	closeNode(t, target)
+}
+
+func configurationIncludesID(configuration hraft.Configuration, id string) bool {
+	for _, server := range configuration.Servers {
+		if string(server.ID) == id {
+			return true
 		}
 	}
-	waitNodeConfiguration(t, nodes, 3, 30*time.Second)
-	waitClusterReady(t, nodes, 60*time.Second)
-	assertConverged(t, nodes, peersFor(nodes), clusterID, 60*time.Second)
-
-	source.setPeers(peerForNode(1, nodes[1]), peerForNode(2, nodes[2]))
-	transfersBefore := metricValue(t, leader.registry, "raft_leadership_transfers_total", nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	shutdownMode, err := leader.node.DrainForShutdown(ctx)
-	cancel()
-	if err != nil {
-		t.Fatalf("leader self-removal drain: %v", err)
-	}
-	if shutdownMode != raft.ShutdownScaleDown {
-		t.Fatalf("leader self-removal mode = %q", shutdownMode)
-	}
-	if got := metricValue(t, leader.registry, "raft_leadership_transfers_total", nil); got != transfersBefore {
-		t.Fatalf("leader transferred before self-removal: %v -> %v", transfersBefore, got)
-	}
-	waitForTombstone(t, leader, 5*time.Second)
-	waitForAnotherLeader(t, nodes[1:], leader)
-	waitNodeConfiguration(t, nodes[1:], 2, 30*time.Second)
-	remaining := []*testNode{nodes[1], nodes[2]}
-	assertConverged(t, remaining, []discovery.Peer{peerForNode(1, nodes[1]), peerForNode(2, nodes[2])}, clusterID, 60*time.Second)
-	closeNode(t, leader)
+	return false
 }
 
 // transferAway asks the current leader to transfer to any other voter and

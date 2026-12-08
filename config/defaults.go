@@ -88,6 +88,7 @@ func DefaultConfig() Config {
 			Enabled:                        true,
 			CleanupDeadServers:             true,
 			DeadServerLastContactThreshold: 24 * time.Hour,
+			DesiredPeerReapAfter:           0,
 			MinQuorum:                      2,
 			StabilizationTime:              10 * time.Second,
 			HeartbeatInterval:              time.Second,
@@ -349,6 +350,7 @@ func RegisterViperDefaults(v *viper.Viper, prefix string) {
 	v.SetDefault(key("autopilot.enabled"), d.Autopilot.Enabled)
 	v.SetDefault(key("autopilot.cleanup_dead_servers"), d.Autopilot.CleanupDeadServers)
 	v.SetDefault(key("autopilot.dead_server_last_contact_threshold"), d.Autopilot.DeadServerLastContactThreshold)
+	v.SetDefault(key("autopilot.desired_peer_reap_after"), d.Autopilot.DesiredPeerReapAfter)
 	v.SetDefault(key("autopilot.min_quorum"), d.Autopilot.MinQuorum)
 	v.SetDefault(key("autopilot.stabilization_time"), d.Autopilot.StabilizationTime)
 	v.SetDefault(key("autopilot.heartbeat_interval"), d.Autopilot.HeartbeatInterval)

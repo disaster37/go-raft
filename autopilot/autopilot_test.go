@@ -306,3 +306,86 @@ func waitForMetric(t *testing.T, ready func() bool) {
 }
 
 var _ observ.MetricsCollector = (*recordingMetrics)(nil)
+
+func TestAutopilotDeadServerHandlerReleasesMutexAndDoesNotRemove(t *testing.T) {
+	r := newTestRaft(t)
+	if err := r.AddNonvoter("dead", hraft.ServerAddress("127.0.0.1:1"), 0, time.Second).Error(); err != nil {
+		t.Fatalf("add nonvoter: %v", err)
+	}
+	var a *Autopilot
+	called := make(chan []hraft.ServerID, 1)
+	a = NewWithDeadServerHandler(config.AutopilotConfig{
+		Enabled:                        true,
+		CleanupDeadServers:             true,
+		DeadServerLastContactThreshold: time.Millisecond,
+		MinQuorum:                      0,
+		StabilizationTime:              0,
+	}, r, "local", r.LeaderCh(), nil, nil, func(_ context.Context, candidates []hraft.ServerID) error {
+		// Re-entering the autopilot lock proves the callback runs unlocked.
+		if _, ok := a.GetFollowerState("dead"); !ok {
+			t.Error("dead candidate state disappeared before the callback")
+		}
+		called <- append([]hraft.ServerID(nil), candidates...)
+		return nil
+	})
+	a.RecordEcho(EchoUpdate{NodeID: "dead", AppliedIndex: 1, Timestamp: time.Now()})
+	a.mu.Lock()
+	a.followers["dead"].LastHeartbeat = time.Now().Add(-time.Hour)
+	a.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- a.RemoveDeadServers(context.Background())
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RemoveDeadServers: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler deadlocked while the autopilot mutex was held")
+	}
+	select {
+	case candidates := <-called:
+		if len(candidates) != 1 || string(candidates[0]) != "dead" {
+			t.Fatalf("candidates = %v", candidates)
+		}
+	default:
+		t.Fatal("dead server handler was not invoked")
+	}
+
+	cfgFuture := r.GetConfiguration()
+	if err := cfgFuture.Error(); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, server := range cfgFuture.Configuration().Servers {
+		if string(server.ID) == "dead" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("callback mode invoked raw Raft removal")
+	}
+}
+
+func TestAutopilotDeadServerHandlerErrorPropagates(t *testing.T) {
+	r := newTestRaft(t)
+	sentinel := context.Canceled
+	a := NewWithDeadServerHandler(config.AutopilotConfig{
+		Enabled:                        true,
+		CleanupDeadServers:             true,
+		DeadServerLastContactThreshold: time.Millisecond,
+		MinQuorum:                      0,
+		StabilizationTime:              0,
+	}, r, "local", r.LeaderCh(), nil, nil, func(context.Context, []hraft.ServerID) error {
+		return sentinel
+	})
+	a.RecordEcho(EchoUpdate{NodeID: "dead", AppliedIndex: 1})
+	a.mu.Lock()
+	a.followers["dead"].LastHeartbeat = time.Now().Add(-time.Hour)
+	a.mu.Unlock()
+	if err := a.RemoveDeadServers(context.Background()); err != sentinel {
+		t.Fatalf("handler error = %v, want %v", err, sentinel)
+	}
+}

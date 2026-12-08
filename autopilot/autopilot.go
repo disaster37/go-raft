@@ -53,6 +53,11 @@ type EchoUpdate struct {
 	Incarnation         uint64 `json:"incarnation,omitempty"`
 }
 
+// DeadServerRemovalHandler receives dead candidates from autopilot. The
+// handler, not autopilot, decides freshness, ordering, quorum, and commit
+// safety. It is invoked without the autopilot mutex held.
+type DeadServerRemovalHandler func(context.Context, []hraft.ServerID) error
+
 // Autopilot manages follower tracking and dead-server cleanup.
 type Autopilot struct {
 	cfg      config.AutopilotConfig
@@ -62,6 +67,7 @@ type Autopilot struct {
 	logger   observ.Logger
 	metrics  observ.MetricsCollector
 	now      func() time.Time
+	handler  DeadServerRemovalHandler
 
 	mu         sync.RWMutex
 	followers  map[hraft.ServerID]*FollowerState
@@ -70,6 +76,17 @@ type Autopilot struct {
 
 // New returns an Autopilot.
 func New(cfg config.AutopilotConfig, r *hraft.Raft, localID string, leaderCh <-chan bool, logger observ.Logger, metrics observ.MetricsCollector) *Autopilot {
+	return newAutopilot(cfg, r, localID, leaderCh, logger, metrics, nil)
+}
+
+// NewWithDeadServerHandler returns an Autopilot that delegates dead candidates
+// to handler instead of calling Raft removal directly. A nil handler retains
+// the legacy RemoveDeadServers behavior.
+func NewWithDeadServerHandler(cfg config.AutopilotConfig, r *hraft.Raft, localID string, leaderCh <-chan bool, logger observ.Logger, metrics observ.MetricsCollector, handler DeadServerRemovalHandler) *Autopilot {
+	return newAutopilot(cfg, r, localID, leaderCh, logger, metrics, handler)
+}
+
+func newAutopilot(cfg config.AutopilotConfig, r *hraft.Raft, localID string, leaderCh <-chan bool, logger observ.Logger, metrics observ.MetricsCollector, handler DeadServerRemovalHandler) *Autopilot {
 	if logger == nil {
 		logger = observ.NewNoopLogger()
 	}
@@ -84,6 +101,7 @@ func New(cfg config.AutopilotConfig, r *hraft.Raft, localID string, leaderCh <-c
 		logger:    logger,
 		metrics:   metrics,
 		now:       time.Now,
+		handler:   handler,
 		followers: map[hraft.ServerID]*FollowerState{},
 	}
 }
@@ -282,6 +300,16 @@ func (a *Autopilot) RemoveDeadServers(ctx context.Context) error {
 		if srv.Suffrage == hraft.Voter {
 			currentVoters++
 		}
+	}
+
+	if a.handler != nil {
+		a.mu.RLock()
+		dead := a.deadServersLocked()
+		a.mu.RUnlock()
+		if len(dead) == 0 {
+			return nil
+		}
+		return a.handler(ctx, dead)
 	}
 
 	a.mu.Lock()

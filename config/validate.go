@@ -54,6 +54,15 @@ func Validate(cfg *Config, hasK8sClient bool) error {
 	if cfg.PerformanceMultiplier < 0 {
 		return fmt.Errorf("performance_multiplier must be >= 0, got %f", cfg.PerformanceMultiplier)
 	}
+	if cfg.Autopilot.DesiredPeerReapAfter > 0 && cfg.TerminationGracePeriod > 0 {
+		minimum := 2 * cfg.TerminationGracePeriod
+		if cfg.Autopilot.DesiredPeerReapAfter < minimum {
+			return fmt.Errorf("autopilot.desired_peer_reap_after %s must be at least 2 * termination_grace_period (%s)", cfg.Autopilot.DesiredPeerReapAfter, minimum)
+		}
+	}
+	if cfg.Autopilot.DesiredPeerReapAfter < 0 {
+		return fmt.Errorf("autopilot.desired_peer_reap_after must be >= 0, got %s", cfg.Autopilot.DesiredPeerReapAfter)
+	}
 	switch cfg.Storage.Backend {
 	case StorageBackendRaftBoltDB, StorageBackendSharedBolt, StorageBackendInmem:
 	default:

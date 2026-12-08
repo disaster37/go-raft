@@ -131,9 +131,12 @@ type AutopilotConfig struct {
 	Enabled                        bool          `mapstructure:"enabled" yaml:"enabled"`
 	CleanupDeadServers             bool          `mapstructure:"cleanup_dead_servers" yaml:"cleanup_dead_servers"`
 	DeadServerLastContactThreshold time.Duration `mapstructure:"dead_server_last_contact_threshold" yaml:"dead_server_last_contact_threshold"`
-	MinQuorum                      int           `mapstructure:"min_quorum" yaml:"min_quorum"`
-	StabilizationTime              time.Duration `mapstructure:"stabilization_time" yaml:"stabilization_time"`
-	HeartbeatInterval              time.Duration `mapstructure:"heartbeat_interval" yaml:"heartbeat_interval"`
+	// DesiredPeerReapAfter is the minimum no-contact age before a non-desired
+	// server may be reaped. Zero derives 2 * TerminationGracePeriod.
+	DesiredPeerReapAfter time.Duration `mapstructure:"desired_peer_reap_after" yaml:"desired_peer_reap_after"`
+	MinQuorum            int           `mapstructure:"min_quorum" yaml:"min_quorum"`
+	StabilizationTime    time.Duration `mapstructure:"stabilization_time" yaml:"stabilization_time"`
+	HeartbeatInterval    time.Duration `mapstructure:"heartbeat_interval" yaml:"heartbeat_interval"`
 }
 
 // JoinConfig controls the membership reconciliation loop.

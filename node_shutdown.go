@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
+	hraft "github.com/hashicorp/raft"
+
 	"github.com/disaster37/go-raft/discovery"
 	"github.com/disaster37/go-raft/internal/fileutil"
 	"github.com/disaster37/go-raft/keyring"
@@ -39,8 +41,15 @@ type tombstone struct {
 	RemovedAt    time.Time `json:"removed_at"`
 }
 
+const (
+	drainPollInterval           = 100 * time.Millisecond
+	drainTransferRetryInterval  = time.Second
+	drainDefaultTransferTimeout = 10 * time.Second
+)
+
 // DrainForShutdown performs lifecycle-aware shutdown. Ordinary Close remains
-// membership-neutral.
+// membership-neutral. Drain never mutates membership: an undesired node exits
+// successfully only after its own retained log proves committed absence.
 func (n *Node) DrainForShutdown(ctx context.Context) (mode ShutdownMode, err error) {
 	start := time.Now()
 	defer func() {
@@ -68,62 +77,146 @@ func (n *Node) DrainForShutdown(ctx context.Context) (mode ShutdownMode, err err
 
 	desired, _, err := n.refreshDesiredPeers(ctx)
 	if err != nil {
-		// Never remove membership based on an API/DNS failure. Perform only a
-		// bounded ordinary leadership transfer so a restart is less disruptive.
-		if n.IsLeader() {
-			n.transferLeadershipBounded(ctx, n.cfg.TerminationGracePeriod/3)
-		}
+		// Never choose a transfer target or mutate membership from an unknown
+		// desired set.
 		return "", fmt.Errorf("drain: refresh desired peers: %w", err)
 	}
-	selfDesired := n.selfInPeers(desired)
-	if selfDesired {
-		if n.IsRemoved() {
+	if n.selfInPeers(desired) {
+		if _, removed, available := n.committedSelfRemoval(); available && removed {
 			return ShutdownObservedRemoval, nil
 		}
 		if n.IsLeader() {
-			n.transferLeadershipBounded(ctx, n.cfg.TerminationGracePeriod/2)
+			n.transferLeadershipToDesiredBounded(ctx, desired)
 		}
 		return ShutdownRestart, nil
 	}
 
-	// Scale-down: never transfer first. If leader, remove self while still
-	// leader; if follower, wait for the live leader reconciler.
-	timeout := n.cfg.Join.ReconcileTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	if n.IsLeader() {
-		if err := n.RemoveServer(n.nodeID, timeout); err != nil {
-			n.logger.Warn("drain: remove self while leader failed; waiting for leader", map[string]any{"error": err.Error()})
-		}
-	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	// Scale-down is observation-only. The live desired leader commits the
+	// removal; this process never calls RemoveServer, RemoveServerAt, or
+	// LeaveCluster. A mid-drain election is handled on the next tick.
+	ticker := time.NewTicker(drainPollInterval)
 	defer ticker.Stop()
-	for !n.IsRemoved() {
+	var nextTransfer time.Time
+	for {
+		configurationIndex, removed, available := n.committedSelfRemoval()
+		if available && removed {
+			if err := n.persistTombstone(configurationIndex); err != nil {
+				return "", fmt.Errorf("drain: persist removal tombstone: %w", err)
+			}
+			n.logger.Info("drained for scale-down", map[string]any{"node_id": n.nodeID, "configuration_index": configurationIndex})
+			return ShutdownScaleDown, nil
+		}
+		if n.IsLeader() && !time.Now().Before(nextTransfer) {
+			nextTransfer = time.Now().Add(drainTransferRetryInterval)
+			freshDesired, _, refreshErr := n.refreshDesiredPeers(ctx)
+			if refreshErr != nil {
+				n.logger.Warn("drain: refresh desired peers for transfer failed", map[string]any{"error": refreshErr.Error()})
+			} else if target, ok := n.healthyDesiredTransferTarget(freshDesired); ok {
+				n.transferLeadershipToTarget(ctx, target)
+			}
+		}
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("drain: wait for self removal: %w", ctx.Err())
+			return "", fmt.Errorf("drain: wait for committed self removal: %w", ctx.Err())
 		case <-ticker.C:
 		}
 	}
-	if err := n.persistTombstone(); err != nil {
-		return "", err
-	}
-	n.logger.Info("drained for scale-down", map[string]any{"node_id": n.nodeID})
-	return ShutdownScaleDown, nil
 }
 
-func (n *Node) transferLeadershipBounded(ctx context.Context, timeout time.Duration) {
-	if timeout <= 0 {
+func (n *Node) drainTransferTimeout() time.Duration {
+	timeout := drainDefaultTransferTimeout
+	if n.cfg != nil && n.cfg.Join.ReconcileTimeout > 0 {
+		timeout = n.cfg.Join.ReconcileTimeout
+	}
+	grace := 60 * time.Second
+	if n.cfg != nil && n.cfg.TerminationGracePeriod > 0 {
+		grace = n.cfg.TerminationGracePeriod
+	}
+	floor := grace / 4
+	if floor < time.Second {
+		floor = time.Second
+	}
+	if floor < timeout {
+		timeout = floor
+	}
+	return timeout
+}
+
+func (n *Node) healthyDesiredTransferTarget(desired []discovery.Peer) (discovery.Peer, bool) {
+	configuration, _, available := n.CommittedConfiguration()
+	if !available {
+		return discovery.Peer{}, false
+	}
+	ap := n.autopilotPtr.Load()
+	if ap == nil {
+		return discovery.Peer{}, false
+	}
+	maxContact := 15 * time.Second
+	if n.cfg != nil && n.cfg.FollowerLastContactMax > 0 {
+		maxContact = n.cfg.FollowerLastContactMax
+	}
+	ordered := append([]discovery.Peer(nil), desired...)
+	sortPeersByOrdinal(ordered)
+	committedByID := make(map[string]hraft.Server, len(configuration.Servers))
+	for _, server := range configuration.Servers {
+		committedByID[string(server.ID)] = server
+	}
+	for _, peer := range ordered {
+		if peer.ID == n.nodeID {
+			continue
+		}
+		server, present := committedByID[peer.ID]
+		if !present || server.Suffrage != hraft.Voter {
+			continue
+		}
+		state, ok := ap.GetFollowerState(hraft.ServerID(peer.ID))
+		if !ok || state == nil || !state.Healthy || state.LastHeartbeat.IsZero() {
+			continue
+		}
+		age := time.Since(state.LastHeartbeat)
+		if age < 0 || age > maxContact {
+			continue
+		}
+		return peer, true
+	}
+	return discovery.Peer{}, false
+}
+
+func (n *Node) transferLeadershipToDesiredBounded(ctx context.Context, desired []discovery.Peer) {
+	target, ok := n.healthyDesiredTransferTarget(desired)
+	if !ok {
 		return
 	}
+	n.transferLeadershipToTarget(ctx, target)
+}
+
+func (n *Node) transferLeadershipToTarget(ctx context.Context, target discovery.Peer) {
+	timeout := n.drainTransferTimeout()
 	transferCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	n.logger.Info("drain: transferring leadership to desired voter", map[string]any{
+		"node_id": n.nodeID,
+		"target":  target.ID,
+		"timeout": timeout.String(),
+	})
 	done := make(chan error, 1)
-	go func() { done <- n.TransferLeadership(transferCtx, timeout) }()
+	go func() {
+		done <- n.TransferLeadershipTo(transferCtx, target.ID, target.Address)
+	}()
 	select {
+	case err := <-done:
+		switch {
+		case err == nil && n.IsLeader():
+			n.logger.Debug("drain: leadership transfer did not move leadership", map[string]any{"target": target.ID})
+		case err == nil:
+			n.logger.Info("drain: leadership transferred", map[string]any{"target": target.ID})
+		case errors.Is(err, hraft.ErrNotLeader), errors.Is(err, hraft.ErrLeadershipLost), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			n.logger.Debug("drain: leadership transfer expected interruption", map[string]any{"target": target.ID, "error": err.Error()})
+		default:
+			n.logger.Warn("drain: leadership transfer failed", map[string]any{"target": target.ID, "error": err.Error()})
+		}
 	case <-transferCtx.Done():
-	case <-done:
+		n.logger.Debug("drain: leadership transfer bounded by deadline", map[string]any{"target": target.ID})
 	}
 }
 
@@ -155,8 +248,12 @@ func (n *Node) refreshDesiredPeers(ctx context.Context) ([]discovery.Peer, int64
 }
 
 func (n *Node) selfInPeers(peers []discovery.Peer) bool {
+	return n.peerInPeers(peers, n.nodeID)
+}
+
+func (n *Node) peerInPeers(peers []discovery.Peer, id string) bool {
 	for _, peer := range peers {
-		if peer.ID == n.nodeID {
+		if peer.ID == id {
 			return true
 		}
 	}
@@ -167,11 +264,11 @@ func (n *Node) tombstonePath() string {
 	return filepath.Join(n.cfg.Dir, tombstoneFileName)
 }
 
-func (n *Node) persistTombstone() error {
+func (n *Node) persistTombstone(configurationIndex uint64) error {
 	t := tombstone{
 		ClusterID:    n.clusterID,
 		NodeID:       n.nodeID,
-		RemovalIndex: n.CommittedIndex(),
+		RemovalIndex: configurationIndex,
 		RemovedAt:    time.Now().UTC(),
 	}
 	raw, err := json.Marshal(t)
