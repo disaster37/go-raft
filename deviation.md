@@ -273,7 +273,7 @@ Task 5 hand-off.
 | 5. Empty follower and ordinal-0 PVC replacement during rotation | `TestTask4ReplaceEmptyPVCsDuringRotation` |
 | 6. Secret NotFound/API outage, cache/Secret selection, publication recovery | `TestTask4SecretUnavailableStartupSelection`, `TestTask4SecretOutageFreshNodeNeverClaims`, `TestTask4CacheSecretSelectionAndPublicationRecovery` |
 | 7. Install/cache failure readiness and recovery | `TestTask4InstallFailureBlocksGatesAndRecovers`, `TestKeyringInstallFailurePublishesReadinessFalse` |
-| 8. Drain timeout, restart, leader self-removal, transfer across phases/shrink | `TestTask4DrainTimeoutLeavesConfigurationAndState`, `TestTask4DrainOrdinaryRestart`, `TestTask4LeaderSelfRemovalWithoutTransfer`, `TestTask4LeadershipTransferAcrossPhases`, `TestTask4LeadershipTransferDuringShrink` |
+| 8. Drain timeout, restart, leader self-removal, transfer across phases/shrink | `TestTask4DrainTimeoutLeavesConfigurationAndState`, `TestTask4DrainOrdinaryRestart`, `TestTask4DrainingLeaderTransfersToDesiredSurvivor`, `TestTask4FollowerElectedMidDrainDoesNotSelfRemove`, `TestTask4LeadershipTransferAcrossPhases`, `TestTask4LeadershipTransferDuringShrink` |
 | 9. Online SharedCA↔self-signed migration | `TestTask4OnlinePKIMigration` |
 | 10. DNS delay/refusal and desired-read failure with pending shrink | `TestTask4DeterministicDNSDelayAndRefusalRecovery`, `TestTask4DesiredReadFailureDuringPendingShrink` |
 | 11. Concurrent membership/rotation/writes/restart/snapshot/restore | `TestTask4ConcurrentLifecycleConverges` |
@@ -300,3 +300,52 @@ Task 5 hand-off.
   lowering the thresholds or skipping the check.
 - No tag, publication, version bump to `v1.1.0`, or release approval is part of
   this slice. Validation precedes those actions.
+
+## Appendix: issue-#4 correction (steps 1–2)
+
+**Date:** 2026-12-08
+**Branch:** `fix/issue-4-scale-down-survivor-removal`
+**Issue:** https://github.com/disaster37/go-raft/issues/4
+
+The lifecycle text above describes the v1.0.1 behavior, including self-removal
+by an undesired leader. The steps-1–2 implementation replaces it:
+
+- `DrainForShutdown` never calls `RemoveServer`, `RemoveServerAt`, or
+  `LeaveCluster`. An undesired node waits for committed absence; a leader at
+  entry or elected mid-drain transfers to a healthy desired voter. Only after
+  committed absence is a tombstone written with the exact configuration index.
+- `IsRemoved`, drain, reconciliation, and reaping use
+  `CommittedConfiguration`, which scans retained logs at or below the commit
+  index. Compaction returns `available=false`; callers fail closed.
+- `DesiredPeers` no longer disables autopilot cleanup. Managed reaping requires a
+  non-desired, committed, highest-ordinal candidate with no contact for strictly
+  longer than `desired_peer_reap_after` (zero derives `2 * grace`).
+
+Two deliberate corrections were required by the real HashiCorp behavior and are
+recorded in ADR-006:
+
+1. A leader whose only configuration entry was compacted re-appends an identical
+   self membership checkpoint; otherwise the committed view could never become
+   available again and reconciliation would deadlock.
+2. After a committed removal, the leader sends a final no-entry AppendEntries
+   commit notification to the live target. HashiCorp can stop replicating before
+   the removed follower advances its commit index, so without this the
+   departing process cannot prove committed absence from its own log.
+
+Readiness may use the latest configuration only to observe positive local
+membership after a snapshot restore; absence is never inferred from it.
+
+Covering tests: `TestTask4DrainingLeaderTransfersToDesiredSurvivor`,
+`TestTask4FollowerElectedMidDrainDoesNotSelfRemove`,
+`TestStatefulSetReplicasOnlyScaleDownAndRetainedPVCRejoin`,
+`TestScanCommittedConfigurationSelectsNewestAtOrBelowCommit`,
+`TestCommittedConfigurationCompactedUnavailable`,
+`TestCommittedConfigurationScanLimit`,
+`TestCommittedConfigurationRetriesReadError`,
+`TestCommittedConfigurationCachesPerCommitAndReturnsClone`,
+`TestIsRemovedUnavailableIsFalse`,
+`TestSelectDesiredReapCandidateNeverChoosesDesiredNode`,
+`TestSelectDesiredReapCandidateThresholdBoundary`,
+`TestSelectDesiredReapCandidateHighestCommittedOrdinalOnly`,
+`TestReapDesiredDeadServersSkipsWithoutMutation`,
+`TestAutopilotDeadServerHandlerReleasesMutexAndDoesNotRemove`.

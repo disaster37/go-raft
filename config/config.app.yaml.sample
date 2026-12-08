@@ -77,7 +77,11 @@ storage:
 autopilot:
   enabled: true
   cleanup_dead_servers: true
+  # Legacy fallback when no live DesiredPeers source is configured.
   dead_server_last_contact_threshold: 24h
+  # Managed reaping threshold. 0 derives 2 * termination_grace_period (120s
+  # for the default 60s grace); positive values below that are rejected.
+  desired_peer_reap_after: 0
   min_quorum: 2
   stabilization_time: 10s
   heartbeat_interval: 1s
