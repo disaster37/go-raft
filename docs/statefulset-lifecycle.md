@@ -41,10 +41,13 @@ committed proof is still read from the new log entry. After snapshot restore,
 only; absence is never inferred from it.
 
 `RemoveServerAt` uses HashiCorp's previous-configuration-index guard and returns
-success only after committed evidence excludes the target. When the target is
-live and received the removal entry, the leader sends a final commit
-notification so the departing process can prove its own committed absence
-without inferring it from the uncommitted latest view.
+success only after committed evidence excludes the target (or the log entry at
+the returned removal index itself is proven committed and excludes it). When the
+target is live, the leader sends a bounded final commit notification — a
+no-entry AppendEntries retried until the target's log covers the removal entry
+— so the departing process can prove its own committed absence without
+inferring it from the uncommitted latest view. An unreachable target is simply
+skipped and its drain fails closed.
 
 ## Drain and retained PVCs
 

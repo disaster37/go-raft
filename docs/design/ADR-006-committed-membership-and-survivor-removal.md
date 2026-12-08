@@ -57,13 +57,33 @@ is issue #4.
   available again. The leader re-appends its current latest configuration as an
   identical self `AddVoter`/`AddNonvoter` checkpoint. This is the only place the
   latest view influences a write, it removes nobody, and committed proof still
-  comes from the new log entry.
-- **Final commit notification.** HashiCorp may stop replicating to a removed
-  follower before that follower advances its commit index, so the departing
-  process cannot always prove absence from its own log. After a committed
-  removal, the leader sends a no-entry AppendEntries commit notification to the
-  live target. Raft's previous-index check rejects it when the target is not at
-  the removal entry, and a dead target is simply skipped.
+  comes from the new log entry. HashiCorp only processes configuration changes
+  through `configurationChangeChIfStable`, which requires
+  `latestIndex == committedIndex` before any request is appended, so the
+  checkpoint cannot smuggle in a different in-flight configuration: at
+  processing time the latest configuration is by definition the committed one.
+  Two leaders appending checkpoints in different terms write content-identical
+  entries, because committed entries are identical on every node that holds
+  them.
+- **Final commit notification.** HashiCorp stops replicating to a removed server
+  as soon as the removal entry is appended (`startStopReplication` runs on
+  append, not commit), so nothing else can ever advance that server's commit
+  index; without a notification the departing process cannot prove committed
+  absence from its own log and `ShutdownScaleDown` would be unreachable in the
+  survivor-removal flow. After a committed removal, the leader sends a
+  no-entry AppendEntries commit notification to the live target. The request is
+  structurally identical to a leader heartbeat: no entries, the true term of
+  the entry preceding the removal, and the genuinely committed removal index as
+  `LeaderCommitIndex`. The receiving side funnels through its normal Raft RPC
+  pipeline, so a stale term is rejected, the follower's commit advance is
+  bounded by its own last index, and a mismatched previous index causes no log
+  mutation. The sender mutates none of its own Raft state; a stale term or a
+  sender that is no longer leader can at worst reset a removed node's election
+  timer for the one-second notification budget. The final replication of the
+  removal entry may still be in flight when the first notification arrives, so
+  the notification retries until the target's last index actually covers the
+  removal entry and gives up after one second; an unreachable target is
+  skipped and its drain fails closed.
 - **Positive readiness fallback.** A snapshot-restored node can retain no
   configuration log entry. `IsVoter`/`IsNonVoter` fall back to the latest
   configuration only to observe positive local membership for readiness;
@@ -72,6 +92,13 @@ is issue #4.
   configuration entry is found. The 4096-entry bound keeps the worst case
   bounded; deployments that compact very aggressively should expect
   `raft_committed_configuration_available == 0` and checkpoint recovery.
+- **Removal confirmation.** `RemoveServerAt` returns once the newest committed
+  configuration excludes the target, or once the log entry at the returned
+  removal index itself is proven to be a committed configuration excluding the
+  target. The HashiCorp future resolves only on commit, so the second check is
+  direct committed evidence even when a concurrent scale-up has already
+  re-added the target and would otherwise keep the first condition false
+  forever.
 - **No snapshot or latest authority.** The design accepts temporary inability to
   mutate membership after compaction rather than guessing membership from an
   uncommitted view.
@@ -85,3 +112,17 @@ is issue #4.
   configuration changes and cannot prove absence.
 - **Blind retry without a checkpoint:** after compaction there is no future log
   entry to discover, so retrying alone cannot recover.
+- **Persisting the last committed configuration index in stable store:** it
+  would preserve a cache across restarts and compaction, but the stable store
+  is not part of the replicated log, so a crash between a configuration commit
+  and the store update could serve a stale index as evidence; the log-derived
+  scan keeps the single authority inside Raft's own log at the cost of
+  bounded unavailability plus the checkpoint recovery above.
+- **Waiting for the removed follower's next successful contact instead of
+  sending a notification:** HashiCorp stops replicating to a removed server at
+  append time, so contact never resumes and the follower would remain stuck
+  below the removal entry forever; only the operator's grace-period kill would
+  end the drain, with no tombstone and no `ShutdownScaleDown`.
+- **Removing the notification and trusting the latest view on the departing
+  node:** that reintroduces exactly the uncommitted-view bug this change
+  fixes.

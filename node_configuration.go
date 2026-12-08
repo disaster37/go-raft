@@ -68,7 +68,7 @@ func scanCommittedConfiguration(logs hraft.LogStore, commitIndex uint64) (hraft.
 // transient read failures are retried.
 func (n *Node) CommittedConfiguration() (hraft.Configuration, uint64, bool) {
 	if n == nil || n.raft == nil || n.backend == nil {
-		n.publishCommittedConfiguration(true)
+		n.publishCommittedConfiguration(false)
 		return hraft.Configuration{}, 0, false
 	}
 	cache := &n.committedConfig

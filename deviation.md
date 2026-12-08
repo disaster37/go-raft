@@ -328,9 +328,12 @@ recorded in ADR-006:
    self membership checkpoint; otherwise the committed view could never become
    available again and reconciliation would deadlock.
 2. After a committed removal, the leader sends a final no-entry AppendEntries
-   commit notification to the live target. HashiCorp can stop replicating before
-   the removed follower advances its commit index, so without this the
-   departing process cannot prove committed absence from its own log.
+   commit notification to the live target. HashiCorp stops replicating to a
+   removed server when the removal entry is appended, so nothing else can ever
+   advance that server's commit index; without this the departing process
+   cannot prove committed absence from its own log. The notification retries
+   until the target's log covers the removal entry (the final replication can
+   still be in flight) and is bounded to one second.
 
 Readiness may use the latest configuration only to observe positive local
 membership after a snapshot restore; absence is never inferred from it.

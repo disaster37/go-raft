@@ -130,12 +130,39 @@ func (n *Node) RemoveServerAt(ctx context.Context, id string, previousConfigurat
 			n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex)
 			return removalIndex, nil
 		}
+		// The RemoveServer future resolves only once the entry at removalIndex
+		// is committed, so that entry is direct committed evidence even when a
+		// concurrent configuration change (for example a scale-up re-adding
+		// the target) has already become the newest committed configuration.
+		// Without this exit the poll above could never terminate.
+		if n.backend != nil && removalCommitProven(n.backend.LogStore(), n.raft.CommitIndex(), removalIndex, id) {
+			n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex)
+			return removalIndex, nil
+		}
 		select {
 		case <-ctx.Done():
 			return removalIndex, fmt.Errorf("confirm committed removal for %s at index %d: %w", id, removalIndex, ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+// removalCommitProven reports whether the log entry at removalIndex is a
+// configuration entry at or below commitIndex that excludes id. It is the
+// direct log-derived proof behind a committed removal, independent of whatever
+// newer configuration entries may exist.
+func removalCommitProven(logs hraft.LogStore, commitIndex, removalIndex uint64, id string) bool {
+	if logs == nil || removalIndex == 0 || commitIndex < removalIndex {
+		return false
+	}
+	var entry hraft.Log
+	if err := logs.GetLog(removalIndex, &entry); err != nil {
+		return false
+	}
+	if entry.Type != hraft.LogConfiguration || entry.Index != removalIndex {
+		return false
+	}
+	return !configurationIncludesServer(hraft.DecodeConfiguration(entry.Data), id)
 }
 
 func configurationIncludesServer(configuration hraft.Configuration, id string) bool {
@@ -847,10 +874,19 @@ func (n *Node) reapDesiredDeadServers(ctx context.Context, candidates []hraft.Se
 }
 
 // notifyRemovalCommit sends a final commit notification to a just-removed live
-// peer. HashiCorp may stop replicating to the target before its commit index
-// observes the removal entry; the departing process still needs its own log to
-// prove committed absence. This RPC carries no entries and is rejected by
-// Raft's own previous-index check when the target is not at the removal entry.
+// peer. HashiCorp stops replicating to a removed server as soon as the removal
+// entry is appended, so nothing else can ever advance that server's commit
+// index; without this notification the departing process cannot prove committed
+// absence from its own log. The request is structurally identical to a leader
+// heartbeat: no entries, the true term of the entry preceding the removal, and
+// the genuinely committed removal index as LeaderCommitIndex. The receiving side
+// processes it through its normal Raft RPC pipeline, so a stale term is
+// rejected, the commit advance is bounded by the target's own last index, and
+// no log mutation happens when the previous-index check fails. The final
+// replication of the removal entry may still be in flight when the first
+// notification arrives, so the loop retries until the target's last index
+// actually covers the removal entry; the whole attempt is bounded by one
+// second, and an unreachable target is simply skipped.
 func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, removalIndex uint64) {
 	if n.transport == nil || address == "" || removalIndex == 0 {
 		return
@@ -862,7 +898,14 @@ func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, remo
 	prevTerm := uint64(0)
 	if prevIndex > 0 && n.backend != nil {
 		var previous hraft.Log
-		if err := n.backend.LogStore().GetLog(prevIndex, &previous); err == nil {
+		if err := n.backend.LogStore().GetLog(prevIndex, &previous); err != nil {
+			// The preceding entry may already be compacted away. An empty
+			// prefix is still a valid no-entry AppendEntries (fresh followers
+			// receive those from real leaders), and the commit advance stays
+			// bounded by the target's own last index either way.
+			prevIndex = 0
+			prevTerm = 0
+		} else {
 			prevTerm = previous.Term
 		}
 	}
@@ -881,18 +924,24 @@ func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, remo
 			PrevLogTerm:       prevTerm,
 			LeaderCommitIndex: removalIndex,
 		}
-		done := make(chan bool, 1)
+		done := make(chan hraft.AppendEntriesResponse, 1)
 		go func() {
 			var response hraft.AppendEntriesResponse
 			if err := n.transport.AppendEntries(hraft.ServerID(id), hraft.ServerAddress(address), request, &response); err != nil {
-				done <- false
+				done <- hraft.AppendEntriesResponse{}
 				return
 			}
-			done <- response.Success
+			done <- response
 		}()
 		select {
-		case success := <-done:
-			if success {
+		case response := <-done:
+			// Success alone is not enough. The response's LastLog is the
+			// target's last index before processing this request: if the
+			// final replication of the removal entry has not landed yet, the
+			// commit advance was bounded by that older index and no further
+			// AppendEntries will arrive. Keep retrying until the target
+			// actually holds the removal entry.
+			if response.Success && response.LastLog >= removalIndex {
 				return
 			}
 		case <-notifyCtx.Done():
