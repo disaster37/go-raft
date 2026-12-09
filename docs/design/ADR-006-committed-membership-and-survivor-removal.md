@@ -2,7 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-08
-- **Issue:** https://github.com/disaster37/go-raft/issues/4
+- **Issue:** https://github.com/disaster37/go-raft/issues/4,
+  https://github.com/disaster37/go-raft/issues/7
 - **Related:** `node_configuration.go`, `node_membership.go`,
   `node_shutdown.go`, `autopilot/autopilot.go`
 
@@ -73,17 +74,37 @@ is issue #4.
   survivor-removal flow. After a committed removal, the leader sends a
   no-entry AppendEntries commit notification to the live target. The request is
   structurally identical to a leader heartbeat: no entries, the true term of
-  the entry preceding the removal, and the genuinely committed removal index as
+  the entry preceding the removal, and the leader's commit index as
   `LeaderCommitIndex`. The receiving side funnels through its normal Raft RPC
   pipeline, so a stale term is rejected, the follower's commit advance is
   bounded by its own last index, and a mismatched previous index causes no log
-  mutation. The sender mutates none of its own Raft state; a stale term or a
-  sender that is no longer leader can at worst reset a removed node's election
-  timer for the one-second notification budget. The final replication of the
-  removal entry may still be in flight when the first notification arrives, so
-  the notification retries until the target's last index actually covers the
-  removal entry and gives up after one second; an unreachable target is
-  skipped and its drain fails closed.
+  mutation. The sender mutates none of its own Raft state. The final
+  replication of the removal entry may still be in flight when the first
+  notification arrives, so the notification retries until the target's last
+  index actually covers the removal entry; an unreachable target is skipped
+  and its drain fails closed.
+- **Bounded removal catch-up.** A removed follower may be lagging far enough
+  that `LastLog < removalIndex`. Advancing only the commit index can never
+  expose the removal in that case: the target applies
+  `min(leaderCommitIndex, lastIndex)` and no later AppendEntries arrives
+  because replication to it has stopped. This is issue #7, and it was an
+  intermittent real-StatefulSet failure. The notification therefore inspects
+  `AppendEntriesResponse.LastLog` and, when the target is behind, sends one
+  bounded AppendEntries carrying the exact suffix
+  `[targetLastLog+1 .. removalIndex]`, using the leader's own retained entries.
+  `PrevLogEntry`/`PrevLogTerm` are read from the leader's log; the request is a
+  normal valid AppendEntries, never a fabricated term or index. Its
+  `LeaderCommitIndex` is the leader's commit index, and the request is limited
+  to 1024 missing entries. If the preceding entry or any required suffix entry
+  has been compacted, or the target rejects the catch-up, the notification
+  returns `ErrRemovalTargetNotCaughtUp` immediately instead of spinning until
+  the drain deadline. Transport failures still retry inside the same
+  one-second budget, which is enforced by one notifier goroutine per committed
+  removal rather than one goroutine per attempt. `raft_removal_catchup_sent_total`
+  and `raft_removal_target_not_caught_up_total` expose both outcomes. The
+  removal itself stays committed and `RemoveServerAt` still returns its
+  removal index: a target that cannot be caught up is a dead-node case for
+  desired-aware reaping, not a reason to un-commit a completed removal.
 - **Positive readiness fallback.** A snapshot-restored node can retain no
   configuration log entry. `IsVoter`/`IsNonVoter` fall back to the latest
   configuration only to observe positive local membership for readiness;
@@ -123,6 +144,12 @@ is issue #4.
   append time, so contact never resumes and the follower would remain stuck
   below the removal entry forever; only the operator's grace-period kill would
   end the drain, with no tombstone and no `ShutdownScaleDown`.
+- **Refusing to finalise a graceful removal until the target is known to have
+  caught up:** this would replace a rare drain timeout with a membership
+  change that can never complete when the target is slow or already gone, and
+  it would let a dead ordinal block a scale-down that the retained quorum has
+  already committed. The bounded catch-up keeps the commit path unchanged and
+  fails closed only on the notification.
 - **Removing the notification and trusting the latest view on the departing
   node:** that reintroduces exactly the uncommitted-view bug this change
   fixes.

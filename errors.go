@@ -39,4 +39,9 @@ var (
 	ErrSelfRemovalForbidden = errors.New("raft: a node must not remove itself")
 	// ErrDesiredServerRemoval is returned when a removal targets a desired peer.
 	ErrDesiredServerRemoval = errors.New("raft: refusing to remove a desired server")
+	// ErrRemovalTargetNotCaughtUp is returned when the leader cannot prove that
+	// a removed live target has received the committed removal. The removal
+	// itself may still be committed; the target must be treated as a dead-node
+	// case instead of waiting for the drain deadline.
+	ErrRemovalTargetNotCaughtUp = errors.New("raft: removal target could not be caught up to the committed removal")
 )

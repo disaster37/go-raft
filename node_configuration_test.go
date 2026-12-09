@@ -385,17 +385,22 @@ func TestNotifyRemovalCommitRetriesUntilTargetHoldsEntry(t *testing.T) {
 		{Success: true, LastLog: 10},
 	}}
 	node := notifyTestNode(t, logs, transport)
-	node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10)
+	if err := node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10); err != nil {
+		t.Fatalf("notification: %v", err)
+	}
 
 	if got := transport.requestCount(); got != 2 {
-		t.Fatalf("notification attempts = %d, want a retry after the entry had not landed", got)
+		t.Fatalf("notification attempts = %d, want one heartbeat plus one catch-up", got)
 	}
 	request := transport.lastRequest()
 	if request.PrevLogEntry != 9 || request.PrevLogTerm != 2 {
 		t.Fatalf("previous index/term = %d/%d, want 9/2", request.PrevLogEntry, request.PrevLogTerm)
 	}
-	if request.LeaderCommitIndex != 10 || len(request.Entries) != 0 {
-		t.Fatalf("commit index = %d entries = %d, want 10/0", request.LeaderCommitIndex, len(request.Entries))
+	if request.LeaderCommitIndex != 10 || len(request.Entries) != 1 {
+		t.Fatalf("commit index = %d entries = %d, want 10/1", request.LeaderCommitIndex, len(request.Entries))
+	}
+	if request.Entries[0].Index != 10 || request.Entries[0].Type != hraft.LogConfiguration {
+		t.Fatalf("catch-up entry = %+v, want the removal configuration at index 10", request.Entries[0])
 	}
 	if string(request.Addr) != "127.0.0.1:8081" || string(request.ID) != "leader-0" {
 		t.Fatalf("header = %q/%q", request.Addr, request.ID)
@@ -413,7 +418,9 @@ func TestNotifyRemovalCommitFallsBackToEmptyPrefixWhenCompacted(t *testing.T) {
 		{Success: true, LastLog: 10},
 	}}
 	node := notifyTestNode(t, logs, transport)
-	node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10)
+	if err := node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10); err != nil {
+		t.Fatalf("notification: %v", err)
+	}
 
 	if got := transport.requestCount(); got != 1 {
 		t.Fatalf("notification attempts = %d, want 1", got)
@@ -424,20 +431,27 @@ func TestNotifyRemovalCommitFallsBackToEmptyPrefixWhenCompacted(t *testing.T) {
 	}
 }
 
-func TestNotifyRemovalCommitIsBoundedWhenTargetNeverAdvances(t *testing.T) {
+func TestNotifyRemovalCommitStopsWhenCatchUpPrefixIsUnavailable(t *testing.T) {
+	// The removal entry survives compaction but the entries the lagging
+	// target needs are gone. The notification must return the sentinel
+	// immediately instead of retrying until the drain deadline.
 	logs := hraft.NewInmemStore()
-	storeTestLog(t, logs, 9, hraft.LogNoop, nil)
 	storeConfiguration(t, logs, 10, testConfiguration("leader-0"))
 
-	transport := &stubNotifyTransport{}
+	transport := &stubNotifyTransport{responses: []hraft.AppendEntriesResponse{
+		{Success: false, LastLog: 8},
+	}}
 	node := notifyTestNode(t, logs, transport)
 	start := time.Now()
-	node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10)
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("notification loop ran %s, want the one-second bound", elapsed)
+	err := node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10)
+	if !errors.Is(err, ErrRemovalTargetNotCaughtUp) {
+		t.Fatalf("notification err = %v, want ErrRemovalTargetNotCaughtUp", err)
 	}
-	if got := transport.requestCount(); got < 2 {
-		t.Fatalf("notification attempts = %d, want retries", got)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("notification ran %s, want an immediate sentinel", elapsed)
+	}
+	if got := transport.requestCount(); got != 1 {
+		t.Fatalf("notification attempts = %d, want no catch-up after an uncompacted prefix failure", got)
 	}
 }
 

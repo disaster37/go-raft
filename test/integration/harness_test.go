@@ -340,6 +340,11 @@ func newNodeMetricsAndRegistry() (*observ.PrometheusMetrics, *prometheus.Registr
 // started later with startTestNode.
 func newStoreCluster(t *testing.T, count, startCount int, store *fakeKeyringStore, mutate func(i int, cfg *config.Config, opts *raft.NodeOptions)) []*testNode {
 	t.Helper()
+	return newStoreClusterWithListenerWrap(t, count, startCount, store, nil, mutate)
+}
+
+func newStoreClusterWithListenerWrap(t *testing.T, count, startCount int, store *fakeKeyringStore, wrap func(i int, ln net.Listener) net.Listener, mutate func(i int, cfg *config.Config, opts *raft.NodeOptions)) []*testNode {
+	t.Helper()
 	ctx := context.Background()
 	listeners := make([]net.Listener, count)
 	addrs := make([]string, count)
@@ -380,8 +385,12 @@ func newStoreCluster(t *testing.T, count, startCount int, store *fakeKeyringStor
 		cfg.TLS.SafetyMargin = time.Minute
 		logger, logs := newCaptureLogger()
 		metrics, registry := newNodeMetricsAndRegistry()
+		ln := listeners[i]
+		if wrap != nil {
+			ln = wrap(i, ln)
+		}
 		opts := raft.NodeOptions{
-			CustomListener:    listeners[i],
+			CustomListener:    ln,
 			Logger:            logger,
 			Metrics:           metrics,
 			BootstrapProvider: store,
@@ -393,7 +402,7 @@ func newStoreCluster(t *testing.T, count, startCount int, store *fakeKeyringStor
 		if err != nil {
 			t.Fatalf("NewNode %d: %v", i, err)
 		}
-		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: listeners[i], cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
+		nodes[i] = &testNode{node: node, addr: addrs[i], dir: dir, listener: ln, cfg: &cfg, opts: opts, logs: logs, metrics: metrics, registry: registry}
 		if i < startCount {
 			if err := node.Start(ctx); err != nil {
 				t.Fatalf("Start %d: %v", i, err)

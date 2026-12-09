@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-09
+
+### Added
+
+- `ErrRemovalTargetNotCaughtUp` and optional metrics
+  `raft_removal_catchup_sent_total` /
+  `raft_removal_target_not_caught_up_total` for the committed-removal
+  notification path.
+
+### Fixed
+
+- Issue #7: a removed follower that had not yet received the removal entry could
+  never prove committed absence. The final notification now uses the target's
+  reported `LastLog` and sends one bounded catch-up AppendEntries with the
+  exact missing suffix from the leader's retained log (maximum 1024 entries).
+  A compacted prefix, rejected catch-up, or oversized gap returns
+  `ErrRemovalTargetNotCaughtUp` instead of spinning until the drain deadline.
+  The removal stays committed; an uncatchable target is a dead-node case for
+  desired-aware reaping.
+
 ## [1.1.0] - 2026-12-09
 
 Lifecycle-completion release: committed membership, survivor-side scale-down

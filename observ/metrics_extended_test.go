@@ -156,10 +156,18 @@ func TestDesiredReaperMetricsValuesAndLabels(t *testing.T) {
 	m.IncDesiredReaperRemovals()
 	requireMetric(t, reg, "raft_desired_reaper_removals_total", nil, 1)
 
+	m.IncRemovalCatchUpSent()
+	m.IncRemovalCatchUpSent()
+	m.IncRemovalTargetNotCaughtUp()
+	requireMetric(t, reg, "raft_removal_catchup_sent_total", nil, 2)
+	requireMetric(t, reg, "raft_removal_target_not_caught_up_total", nil, 1)
+
 	noop := NoopMetrics{}
 	noop.SetCommittedConfigurationAvailable(true)
 	noop.IncCommittedConfigurationScanErrors()
 	noop.SetDesiredReaperThresholdSeconds(1)
 	noop.IncDesiredReaperSkipped("desired_read")
 	noop.IncDesiredReaperRemovals()
+	noop.IncRemovalCatchUpSent()
+	noop.IncRemovalTargetNotCaughtUp()
 }

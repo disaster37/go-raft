@@ -127,7 +127,7 @@ func (n *Node) RemoveServerAt(ctx context.Context, id string, previousConfigurat
 	for {
 		configuration, configurationIndex, available := n.CommittedConfiguration()
 		if available && configurationIndex >= removalIndex && !configurationIncludesServer(configuration, id) {
-			n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex)
+			n.recordRemovalNotification(id, removalIndex, n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex))
 			return removalIndex, nil
 		}
 		// The RemoveServer future resolves only once the entry at removalIndex
@@ -136,7 +136,7 @@ func (n *Node) RemoveServerAt(ctx context.Context, id string, previousConfigurat
 		// the target) has already become the newest committed configuration.
 		// Without this exit the poll above could never terminate.
 		if n.backend != nil && removalCommitProven(n.backend.LogStore(), n.raft.CommitIndex(), removalIndex, id) {
-			n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex)
+			n.recordRemovalNotification(id, removalIndex, n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex))
 			return removalIndex, nil
 		}
 		select {
@@ -879,39 +879,62 @@ func (n *Node) reapDesiredDeadServers(ctx context.Context, candidates []hraft.Se
 // index; without this notification the departing process cannot prove committed
 // absence from its own log. The request is structurally identical to a leader
 // heartbeat: no entries, the true term of the entry preceding the removal, and
-// the genuinely committed removal index as LeaderCommitIndex. The receiving side
-// processes it through its normal Raft RPC pipeline, so a stale term is
-// rejected, the commit advance is bounded by the target's own last index, and
-// no log mutation happens when the previous-index check fails. The final
-// replication of the removal entry may still be in flight when the first
-// notification arrives, so the loop retries until the target's last index
-// actually covers the removal entry; the whole attempt is bounded by one
-// second, and an unreachable target is simply skipped.
-func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, removalIndex uint64) {
+// the leader's commit index as LeaderCommitIndex. The receiving side processes
+// it through its normal Raft RPC pipeline, so a stale term is rejected, the
+// commit advance is bounded by the target's own last index, and no log mutation
+// happens when the previous-index check fails.
+//
+// A removed follower may still be missing the removal entry itself. Its
+// AppendEntriesResponse.LastLog then exposes the lag, and a single bounded
+// catch-up AppendEntries delivers the missing suffix from the leader's own
+// retained log. If the required prefix has been compacted away or the target
+// rejects the catch-up, the notification cannot prove committed absence and
+// returns ErrRemovalTargetNotCaughtUp instead of spinning until the drain
+// deadline. The whole path, including transport error retries, is bounded by
+// the one-second notification budget.
+func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, removalIndex uint64) error {
 	if n.transport == nil || address == "" || removalIndex == 0 {
-		return
+		return nil
 	}
-	notifyCtx, cancel := context.WithTimeout(ctx, time.Second)
+	notifyCtx, cancel := context.WithTimeout(ctx, removalNotifyBudget)
 	defer cancel()
 
-	prevIndex := removalIndex - 1
-	prevTerm := uint64(0)
-	if prevIndex > 0 && n.backend != nil {
-		var previous hraft.Log
-		if err := n.backend.LogStore().GetLog(prevIndex, &previous); err != nil {
-			// The preceding entry may already be compacted away. An empty
-			// prefix is still a valid no-entry AppendEntries (fresh followers
-			// receive those from real leaders), and the commit advance stays
-			// bounded by the target's own last index either way.
-			prevIndex = 0
-			prevTerm = 0
-		} else {
-			prevTerm = previous.Term
+	done := make(chan error, 1)
+	go func() {
+		done <- n.runRemovalNotification(notifyCtx, id, address, removalIndex)
+	}()
+
+	var err error
+	select {
+	case err = <-done:
+	case <-notifyCtx.Done():
+		err = fmt.Errorf("%w: notification budget expired", ErrRemovalTargetNotCaughtUp)
+	}
+	if errors.Is(err, ErrRemovalTargetNotCaughtUp) {
+		if metrics, ok := n.metrics.(observ.RemovalCatchUpMetricsCollector); ok {
+			metrics.IncRemovalTargetNotCaughtUp()
 		}
 	}
+	return err
+}
+
+const (
+	removalNotifyBudget        = time.Second
+	removalNotifyRetryInterval = 50 * time.Millisecond
+	removalCatchUpEntryLimit   = 1024
+)
+
+func (n *Node) runRemovalNotification(ctx context.Context, id, address string, removalIndex uint64) error {
+	leaderCommitIndex := removalIndex
+	if n.raft != nil {
+		if commitIndex := n.raft.CommitIndex(); commitIndex > leaderCommitIndex {
+			leaderCommitIndex = commitIndex
+		}
+	}
+	prevIndex, prevTerm := n.removalNotificationPrefix(removalIndex)
 	for {
-		if notifyCtx.Err() != nil {
-			return
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: notification budget expired", ErrRemovalTargetNotCaughtUp)
 		}
 		request := &hraft.AppendEntriesRequest{
 			RPCHeader: hraft.RPCHeader{
@@ -922,36 +945,133 @@ func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, remo
 			Term:              n.currentTerm(),
 			PrevLogEntry:      prevIndex,
 			PrevLogTerm:       prevTerm,
-			LeaderCommitIndex: removalIndex,
+			LeaderCommitIndex: leaderCommitIndex,
 		}
-		done := make(chan hraft.AppendEntriesResponse, 1)
-		go func() {
-			var response hraft.AppendEntriesResponse
-			if err := n.transport.AppendEntries(hraft.ServerID(id), hraft.ServerAddress(address), request, &response); err != nil {
-				done <- hraft.AppendEntriesResponse{}
-				return
+		var response hraft.AppendEntriesResponse
+		if err := n.transport.AppendEntries(hraft.ServerID(id), hraft.ServerAddress(address), request, &response); err != nil {
+			if !waitRemovalNotify(ctx) {
+				return fmt.Errorf("%w: notification budget expired", ErrRemovalTargetNotCaughtUp)
 			}
-			done <- response
-		}()
-		select {
-		case response := <-done:
-			// Success alone is not enough. The response's LastLog is the
-			// target's last index before processing this request: if the
-			// final replication of the removal entry has not landed yet, the
-			// commit advance was bounded by that older index and no further
-			// AppendEntries will arrive. Keep retrying until the target
-			// actually holds the removal entry.
-			if response.Success && response.LastLog >= removalIndex {
-				return
+			continue
+		}
+		if response.Success && response.LastLog >= removalIndex {
+			return nil
+		}
+		if response.LastLog < removalIndex {
+			catchUpErr := n.sendRemovalCatchUp(id, address, response.LastLog, removalIndex, leaderCommitIndex)
+			if catchUpErr == nil {
+				return nil
 			}
-		case <-notifyCtx.Done():
-			return
+			if errors.Is(catchUpErr, ErrRemovalTargetNotCaughtUp) {
+				return catchUpErr
+			}
+			if !waitRemovalNotify(ctx) {
+				return fmt.Errorf("%w: notification budget expired", ErrRemovalTargetNotCaughtUp)
+			}
+			continue
 		}
-		select {
-		case <-notifyCtx.Done():
-			return
-		case <-time.After(50 * time.Millisecond):
+		return fmt.Errorf("%w: target rejected the commit notification with last log %d", ErrRemovalTargetNotCaughtUp, response.LastLog)
+	}
+}
+
+// removalNotificationPrefix returns the entry preceding the removal. A
+// compacted prefix is not an error for the no-entry notification: an empty
+// prefix is still a valid leader heartbeat and the response's LastLog exposes
+// the lag. The catch-up request re-derives its own prefix from that LastLog.
+func (n *Node) removalNotificationPrefix(removalIndex uint64) (uint64, uint64) {
+	prevIndex := removalIndex - 1
+	if prevIndex == 0 || n.backend == nil {
+		return prevIndex, 0
+	}
+	var previous hraft.Log
+	if err := n.backend.LogStore().GetLog(prevIndex, &previous); err != nil {
+		return 0, 0
+	}
+	return prevIndex, previous.Term
+}
+
+// sendRemovalCatchUp sends one AppendEntries carrying the exact suffix the
+// target is missing, from targetLastLog+1 through removalIndex. It never
+// fabricates a term or index: a compacted preceding entry, a compacted suffix
+// entry, or a catch-up larger than the bound returns ErrRemovalTargetNotCaughtUp.
+// A rejected catch-up is also that sentinel; only transport failures are
+// retried by the caller inside the notification budget.
+func (n *Node) sendRemovalCatchUp(id, address string, targetLastLog, removalIndex, leaderCommitIndex uint64) error {
+	if targetLastLog >= removalIndex {
+		return nil
+	}
+	if removalIndex-targetLastLog > removalCatchUpEntryLimit {
+		return fmt.Errorf("%w: target is %d entries behind (catch-up limit %d)", ErrRemovalTargetNotCaughtUp, removalIndex-targetLastLog, removalCatchUpEntryLimit)
+	}
+	prevTerm := uint64(0)
+	if targetLastLog > 0 {
+		if n.backend == nil {
+			return fmt.Errorf("%w: no log store for previous entry %d", ErrRemovalTargetNotCaughtUp, targetLastLog)
 		}
+		var previous hraft.Log
+		if err := n.backend.LogStore().GetLog(targetLastLog, &previous); err != nil {
+			return fmt.Errorf("%w: previous entry %d is unavailable: %v", ErrRemovalTargetNotCaughtUp, targetLastLog, err)
+		}
+		prevTerm = previous.Term
+	}
+	entries := make([]*hraft.Log, 0, removalCatchUpEntryLimit)
+	for index := targetLastLog + 1; index <= removalIndex; index++ {
+		if n.backend == nil {
+			return fmt.Errorf("%w: no log store for entry %d", ErrRemovalTargetNotCaughtUp, index)
+		}
+		var entry hraft.Log
+		if err := n.backend.LogStore().GetLog(index, &entry); err != nil {
+			return fmt.Errorf("%w: entry %d is unavailable: %v", ErrRemovalTargetNotCaughtUp, index, err)
+		}
+		entryCopy := entry
+		entries = append(entries, &entryCopy)
+	}
+	if metrics, ok := n.metrics.(observ.RemovalCatchUpMetricsCollector); ok {
+		metrics.IncRemovalCatchUpSent()
+	}
+	request := &hraft.AppendEntriesRequest{
+		RPCHeader: hraft.RPCHeader{
+			ProtocolVersion: hraft.ProtocolVersionMax,
+			ID:              []byte(n.nodeID),
+			Addr:            []byte(n.advertise),
+		},
+		Term:              n.currentTerm(),
+		PrevLogEntry:      targetLastLog,
+		PrevLogTerm:       prevTerm,
+		Entries:           entries,
+		LeaderCommitIndex: leaderCommitIndex,
+	}
+	var response hraft.AppendEntriesResponse
+	if err := n.transport.AppendEntries(hraft.ServerID(id), hraft.ServerAddress(address), request, &response); err != nil {
+		return fmt.Errorf("send removal catch-up: %w", err)
+	}
+	if !response.Success {
+		return fmt.Errorf("%w: catch-up rejected at previous index %d", ErrRemovalTargetNotCaughtUp, targetLastLog)
+	}
+	return nil
+}
+
+// recordRemovalNotification logs a failed best-effort notification. The
+// removal is already committed at this point, so this never turns a committed
+// removal into a failed one; the target is instead a dead-node case for the
+// desired-aware reaper and drain fails closed on that side.
+func (n *Node) recordRemovalNotification(id string, removalIndex uint64, err error) {
+	if err == nil {
+		return
+	}
+	n.loggerForConfiguration().Warn("removal commit notification could not prove the target caught up", map[string]any{
+		"target":        id,
+		"removal_index": removalIndex,
+		"error":         err.Error(),
+	})
+}
+
+func waitRemovalNotify(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(removalNotifyRetryInterval):
+		return true
 	}
 }
 

@@ -22,6 +22,16 @@ voter; it never removes itself. Drain is terminal until `Close`; an ordinary
 `Close` never changes membership. Do not call signal-time `LeaveCluster` as the
 shutdown path.
 
+If a removed follower is lagging behind the removal entry, the survivor's final
+notification sends one bounded catch-up AppendEntries with the missing suffix.
+If the required prefix was compacted, the gap exceeds 1024 entries, or the
+target rejects the catch-up, the leader reports
+`ErrRemovalTargetNotCaughtUp` and moves on: the removal is still committed, and
+the target is treated as a dead-node case covered by desired-aware reaping.
+This is the issue #7 fix for an intermittent scale-down timeout where the
+survivor had committed the removal but the removed follower's commit index
+could never reach it.
+
 Committed membership is read from retained logs, never from the latest
 (uncommitted) configuration. If compaction hides every configuration entry the
 view is unavailable, and drain/removal/reaping fail closed. A leader that has
@@ -93,6 +103,8 @@ Key metrics:
 - `raft_desired_reaper_threshold_seconds`,
   `raft_desired_reaper_skipped_total{reason}`,
   `raft_desired_reaper_removals_total`
+- `raft_removal_catchup_sent_total`,
+  `raft_removal_target_not_caught_up_total`
 
 Alert on:
 
@@ -110,6 +122,9 @@ Alert on:
   scale operation or partition is in progress
 - `raft_drain_mode{mode="timeout"}` after a scale-down: the survivor did not
   commit the removal inside the drain budget
+- `raft_removal_target_not_caught_up_total` rising: the survivor committed the
+  removal but could not prove the target caught up (compacted prefix, rejected
+  catch-up, or unreachable target); the target will be treated as dead
 
 Readiness is false from the moment drain starts and remains false through a
 drain timeout; `Close` publishes false as well. A failed keyring install keeps
