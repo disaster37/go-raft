@@ -254,16 +254,24 @@ func TestCommittedConfigurationNilSafety(t *testing.T) {
 }
 
 func TestNotifyRemovalCommitGuards(t *testing.T) {
-	(&Node{}).notifyRemovalCommit(context.Background(), "id", "127.0.0.1:1", 1)
+	if err := (&Node{}).notifyRemovalCommit(context.Background(), "id", "127.0.0.1:1", 1); err != nil {
+		t.Fatalf("nil node notification: %v", err)
+	}
 
 	transport := &stubNotifyTransport{}
 	node := notifyTestNode(t, hraft.NewInmemStore(), transport)
-	node.notifyRemovalCommit(context.Background(), "id", "", 1)
-	node.notifyRemovalCommit(context.Background(), "id", "127.0.0.1:1", 0)
+	if err := node.notifyRemovalCommit(context.Background(), "id", "", 1); err != nil {
+		t.Fatalf("empty address notification: %v", err)
+	}
+	if err := node.notifyRemovalCommit(context.Background(), "id", "127.0.0.1:1", 0); err != nil {
+		t.Fatalf("zero removal notification: %v", err)
+	}
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	node.notifyRemovalCommit(canceled, "id", "127.0.0.1:1", 1)
+	if err := node.notifyRemovalCommit(canceled, "id", "127.0.0.1:1", 1); !errors.Is(err, ErrRemovalTargetNotCaughtUp) {
+		t.Fatalf("canceled notification err = %v, want ErrRemovalTargetNotCaughtUp", err)
+	}
 	if got := transport.requestCount(); got != 0 {
 		t.Fatalf("guarded notification attempts = %d, want 0", got)
 	}
@@ -276,12 +284,110 @@ func TestNotifyRemovalCommitTransportErrorIsBounded(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	node.notifyRemovalCommit(ctx, "id", "127.0.0.1:1", 5)
+	err := node.notifyRemovalCommit(ctx, "id", "127.0.0.1:1", 5)
+	if !errors.Is(err, ErrRemovalTargetNotCaughtUp) {
+		t.Fatalf("failing notification err = %v, want ErrRemovalTargetNotCaughtUp", err)
+	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("failing notification ran %s, want the one-second bound", elapsed)
 	}
 	if transport.attempts.Load() == 0 {
 		t.Fatal("failing transport was never called")
+	}
+}
+
+// removalCatchUpMetrics counts the notification-specific optional metrics.
+type removalCatchUpMetrics struct {
+	observ.NoopMetrics
+	catchUpSent atomic.Int32
+	notCaughtUp atomic.Int32
+}
+
+func (m *removalCatchUpMetrics) IncRemovalCatchUpSent()       { m.catchUpSent.Add(1) }
+func (m *removalCatchUpMetrics) IncRemovalTargetNotCaughtUp() { m.notCaughtUp.Add(1) }
+
+func TestNotifyRemovalCommitCatchUpDeliversMissingEntries(t *testing.T) {
+	logs := hraft.NewInmemStore()
+	storeTestLog(t, logs, 7, hraft.LogNoop, nil)
+	storeTestLog(t, logs, 8, hraft.LogNoop, nil)
+	storeTestLog(t, logs, 9, hraft.LogNoop, nil)
+	storeConfiguration(t, logs, 10, testConfiguration("leader-0"))
+
+	transport := &stubNotifyTransport{responses: []hraft.AppendEntriesResponse{
+		{Success: false, LastLog: 7},
+		{Success: true, LastLog: 7},
+	}}
+	node := notifyTestNode(t, logs, transport)
+	metrics := &removalCatchUpMetrics{}
+	node.metrics = metrics
+	if err := node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10); err != nil {
+		t.Fatalf("notification: %v", err)
+	}
+	if got := transport.requestCount(); got != 2 {
+		t.Fatalf("notification attempts = %d, want one heartbeat plus one catch-up", got)
+	}
+	request := transport.lastRequest()
+	if request.PrevLogEntry != 7 || request.PrevLogTerm != 0 {
+		t.Fatalf("catch-up previous index/term = %d/%d, want 7/0", request.PrevLogEntry, request.PrevLogTerm)
+	}
+	if request.LeaderCommitIndex != 10 {
+		t.Fatalf("catch-up commit index = %d, want 10", request.LeaderCommitIndex)
+	}
+	if len(request.Entries) != 3 {
+		t.Fatalf("catch-up entries = %d, want 3", len(request.Entries))
+	}
+	for i, entry := range request.Entries {
+		want := uint64(8 + i)
+		if entry.Index != want {
+			t.Fatalf("catch-up entry %d index = %d, want %d", i, entry.Index, want)
+		}
+	}
+	if request.Entries[2].Type != hraft.LogConfiguration {
+		t.Fatalf("last catch-up entry type = %v, want the removal configuration", request.Entries[2].Type)
+	}
+	if metrics.catchUpSent.Load() != 1 || metrics.notCaughtUp.Load() != 0 {
+		t.Fatalf("metrics catch-up/not-caught-up = %d/%d, want 1/0", metrics.catchUpSent.Load(), metrics.notCaughtUp.Load())
+	}
+}
+
+func TestNotifyRemovalCommitCatchUpRejectionReturnsSentinel(t *testing.T) {
+	logs := hraft.NewInmemStore()
+	storeTestLog(t, logs, 9, hraft.LogNoop, nil)
+	storeConfiguration(t, logs, 10, testConfiguration("leader-0"))
+
+	transport := &stubNotifyTransport{responses: []hraft.AppendEntriesResponse{
+		{Success: true, LastLog: 9},
+		{Success: false, LastLog: 9},
+	}}
+	node := notifyTestNode(t, logs, transport)
+	metrics := &removalCatchUpMetrics{}
+	node.metrics = metrics
+	err := node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", 10)
+	if !errors.Is(err, ErrRemovalTargetNotCaughtUp) {
+		t.Fatalf("notification err = %v, want ErrRemovalTargetNotCaughtUp", err)
+	}
+	if got := transport.requestCount(); got != 2 {
+		t.Fatalf("notification attempts = %d, want heartbeat plus rejected catch-up", got)
+	}
+	if metrics.catchUpSent.Load() != 1 || metrics.notCaughtUp.Load() != 1 {
+		t.Fatalf("metrics catch-up/not-caught-up = %d/%d, want 1/1", metrics.catchUpSent.Load(), metrics.notCaughtUp.Load())
+	}
+}
+
+func TestNotifyRemovalCommitCatchUpIsBoundedByEntryLimit(t *testing.T) {
+	logs := hraft.NewInmemStore()
+	storeConfiguration(t, logs, removalCatchUpEntryLimit+2, testConfiguration("leader-0"))
+
+	transport := &stubNotifyTransport{responses: []hraft.AppendEntriesResponse{
+		{Success: true, LastLog: 1},
+	}}
+	node := notifyTestNode(t, logs, transport)
+	err := node.notifyRemovalCommit(context.Background(), "removed-1", "127.0.0.1:9", removalCatchUpEntryLimit+2)
+	if !errors.Is(err, ErrRemovalTargetNotCaughtUp) {
+		t.Fatalf("notification err = %v, want ErrRemovalTargetNotCaughtUp", err)
+	}
+	if got := transport.requestCount(); got != 1 {
+		t.Fatalf("notification attempts = %d, want no oversized catch-up", got)
 	}
 }
 

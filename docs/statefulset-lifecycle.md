@@ -43,11 +43,15 @@ only; absence is never inferred from it.
 `RemoveServerAt` uses HashiCorp's previous-configuration-index guard and returns
 success only after committed evidence excludes the target (or the log entry at
 the returned removal index itself is proven committed and excludes it). When the
-target is live, the leader sends a bounded final commit notification — a
-no-entry AppendEntries retried until the target's log covers the removal entry
-— so the departing process can prove its own committed absence without
-inferring it from the uncommitted latest view. An unreachable target is simply
-skipped and its drain fails closed.
+target is live, the leader sends a bounded final commit notification so the
+departing process can prove its own committed absence without inferring it from
+the uncommitted latest view. If the target reports `LastLog < removalIndex`,
+the leader sends one bounded catch-up AppendEntries with the missing suffix from
+its own retained log. A compacted prefix, a rejected catch-up, or an oversized
+gap returns `ErrRemovalTargetNotCaughtUp` immediately instead of retrying until
+the drain deadline. An unreachable target is skipped and its drain fails closed.
+The removal remains committed in every case; the target becomes a dead-node
+case for desired-aware reaping.
 
 ## Drain and retained PVCs
 
@@ -71,8 +75,9 @@ scan errors, the effective reap threshold, reap skip reasons, and successful
 reaps are exported as `raft_committed_configuration_available`,
 `raft_committed_configuration_scan_errors_total`,
 `raft_desired_reaper_threshold_seconds`,
-`raft_desired_reaper_skipped_total{reason}`, and
-`raft_desired_reaper_removals_total`.
+`raft_desired_reaper_skipped_total{reason}`,
+`raft_desired_reaper_removals_total`, `raft_removal_catchup_sent_total`, and
+`raft_removal_target_not_caught_up_total`.
 
 A tombstoned PVC that starts in a desired ordinal performs an automatic clean
 rejoin before TLS/Raft startup: Raft state, FSM state, keyring cache, and derived

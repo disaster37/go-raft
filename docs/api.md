@@ -13,11 +13,11 @@ regenerate the full reference.
 - `Node.IsLeader`, `IsVoter`, `IsNonVoter`, `IsStarted`, `IsRemoved`, `IsCleanState`
 - `Node.NodeID`, `LeaderAddress`, `LeaderWithID`, `AppliedIndex`, `CommittedIndex`, `Stats`, `GetConfiguration`
 - `Node.CommittedConfiguration() (hraft.Configuration, uint64, bool)` returns the newest log-derived configuration at or below the commit index. `available=false` means callers must not use it as membership evidence; `GetConfiguration` remains the latest, possibly uncommitted view.
-- `Node.RemoveServerAt(ctx, id, previousConfigurationIndex) (uint64, error)` waits for committed evidence. Rejects self-removal, undesired leaders, draining writers, and desired targets.
+- `Node.RemoveServerAt(ctx, id, previousConfigurationIndex) (uint64, error)` waits for committed evidence. Rejects self-removal, undesired leaders, draining writers, and desired targets. It sends a bounded catch-up notification to a lagging target; notification failure never un-commits the removal and is reported through `ErrRemovalTargetNotCaughtUp` internally, logs, and `raft_removal_target_not_caught_up_total`.
 - `Node.AddVoter`, `AddNonvoter`, `RemoveServer`, `ReconcileMembership`, `StartJoinLoop`, `StepDown`, `TransferLeadership`, `TransferLeadershipTo`, `LeaveCluster`
 - `Node.Apply`, `ApplyCommand`, `ApplyMulti`, `FSM`, `KV`, `Storage`, `TLSProvider`, `KeyringManager`, `Autopilot`, `RawRaft`
 - `NodeOptions`, `GenerationFencer`, `ReplicaCountAuthorizer`
-- Sentinel errors: `ErrNotLeader`, `ErrRaftTimeout`, `ErrNodeRemoved`, `ErrAlreadyClosed`, `ErrInvalidConfig`, `ErrBootstrapTimeout`, `ErrConflict`, `ErrNotFound`, `ErrCommittedConfigurationUnavailable`, `ErrNotDesiredLeader`, `ErrSelfRemovalForbidden`, `ErrDesiredServerRemoval`
+- Sentinel errors: `ErrNotLeader`, `ErrRaftTimeout`, `ErrNodeRemoved`, `ErrAlreadyClosed`, `ErrInvalidConfig`, `ErrBootstrapTimeout`, `ErrConflict`, `ErrNotFound`, `ErrCommittedConfigurationUnavailable`, `ErrNotDesiredLeader`, `ErrSelfRemovalForbidden`, `ErrDesiredServerRemoval`, `ErrRemovalTargetNotCaughtUp`
 
 ## Package `config`
 

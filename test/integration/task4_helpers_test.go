@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,9 +38,22 @@ func newTask4Cluster(
 	mutate func(i int, cfg *config.Config, opts *raft.NodeOptions),
 ) ([]*testNode, *fakeKeyringStore, *dynamicDesired) {
 	t.Helper()
+	return newTask4ClusterWithListenerWrap(t, pkiMode, backend, count, desired, nil, mutate)
+}
+
+func newTask4ClusterWithListenerWrap(
+	t *testing.T,
+	pkiMode config.PKIMode,
+	backend config.StorageBackendType,
+	count int,
+	desired bool,
+	wrap func(i int, ln net.Listener) net.Listener,
+	mutate func(i int, cfg *config.Config, opts *raft.NodeOptions),
+) ([]*testNode, *fakeKeyringStore, *dynamicDesired) {
+	t.Helper()
 	store := newFakeKeyringStoreMode("", pkiMode)
 	source := &dynamicDesired{}
-	nodes := newStoreCluster(t, count, 0, store, func(i int, cfg *config.Config, opts *raft.NodeOptions) {
+	nodes := newStoreClusterWithListenerWrap(t, count, 0, store, wrap, func(i int, cfg *config.Config, opts *raft.NodeOptions) {
 		cfg.Storage.Backend = backend
 		cfg.TLS.PKIMode = pkiMode
 		cfg.Autopilot.Enabled = true

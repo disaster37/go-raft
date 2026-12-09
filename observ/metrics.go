@@ -51,6 +51,14 @@ type DesiredReaperMetricsCollector interface {
 	IncDesiredReaperRemovals()
 }
 
+// RemovalCatchUpMetricsCollector is the optional committed-removal
+// notification surface. It is separate from the required MetricsCollector
+// interface so existing implementations stay compatible.
+type RemovalCatchUpMetricsCollector interface {
+	IncRemovalCatchUpSent()
+	IncRemovalTargetNotCaughtUp()
+}
+
 // NoopMetrics discards every metric update.
 type NoopMetrics struct{}
 
@@ -85,6 +93,8 @@ func (NoopMetrics) IncCommittedConfigurationScanErrors()       {}
 func (NoopMetrics) SetDesiredReaperThresholdSeconds(float64)   {}
 func (NoopMetrics) IncDesiredReaperSkipped(string)             {}
 func (NoopMetrics) IncDesiredReaperRemovals()                  {}
+func (NoopMetrics) IncRemovalCatchUpSent()                     {}
+func (NoopMetrics) IncRemovalTargetNotCaughtUp()               {}
 
 // PrometheusMetrics is the Prometheus-backed MetricsCollector.
 type PrometheusMetrics struct {
@@ -127,6 +137,9 @@ type PrometheusMetrics struct {
 	desiredReaperThreshold           prometheus.Gauge
 	desiredReaperSkipped             *prometheus.CounterVec
 	desiredReaperRemovals            prometheus.Counter
+
+	removalCatchUpSent       prometheus.Counter
+	removalTargetNotCaughtUp prometheus.Counter
 }
 
 // NewPrometheusMetrics creates and registers the raft metrics on reg. A nil
@@ -285,6 +298,14 @@ func NewPrometheusMetrics(reg prometheus.Registerer) *PrometheusMetrics {
 			Name: "raft_desired_reaper_removals_total",
 			Help: "Total committed removals performed by the desired-aware reaper.",
 		}),
+		removalCatchUpSent: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "raft_removal_catchup_sent_total",
+			Help: "Total removal catch-up AppendEntries requests sent to a lagging removed target.",
+		}),
+		removalTargetNotCaughtUp: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "raft_removal_target_not_caught_up_total",
+			Help: "Total committed removals whose target could not be proven caught up.",
+		}),
 	}
 	m.state = registerCollector(reg, m.state)
 	m.term = registerCollector(reg, m.term)
@@ -323,6 +344,8 @@ func NewPrometheusMetrics(reg prometheus.Registerer) *PrometheusMetrics {
 	m.desiredReaperThreshold = registerCollector(reg, m.desiredReaperThreshold)
 	m.desiredReaperSkipped = registerCollector(reg, m.desiredReaperSkipped)
 	m.desiredReaperRemovals = registerCollector(reg, m.desiredReaperRemovals)
+	m.removalCatchUpSent = registerCollector(reg, m.removalCatchUpSent)
+	m.removalTargetNotCaughtUp = registerCollector(reg, m.removalTargetNotCaughtUp)
 	return m
 }
 
@@ -462,4 +485,12 @@ func (m *PrometheusMetrics) IncDesiredReaperSkipped(reason string) {
 
 func (m *PrometheusMetrics) IncDesiredReaperRemovals() {
 	m.desiredReaperRemovals.Inc()
+}
+
+func (m *PrometheusMetrics) IncRemovalCatchUpSent() {
+	m.removalCatchUpSent.Inc()
+}
+
+func (m *PrometheusMetrics) IncRemovalTargetNotCaughtUp() {
+	m.removalTargetNotCaughtUp.Inc()
 }

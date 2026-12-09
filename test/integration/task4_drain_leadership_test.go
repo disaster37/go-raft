@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,77 @@ import (
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/testutil"
 )
+
+// gatedListener isolates a running follower from inbound Raft RPCs without
+// stopping its process or its local storage. Closing the gate discards existing
+// and newly accepted connections; opening it lets the leader's removal
+// notification reach the still-running, deliberately lagging target.
+type gatedListener struct {
+	inner net.Listener
+	mu    sync.Mutex
+	open  bool
+	conns map[net.Conn]struct{}
+}
+
+func newGatedListener(inner net.Listener) *gatedListener {
+	return &gatedListener{inner: inner, open: true, conns: make(map[net.Conn]struct{})}
+}
+
+func (l *gatedListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.inner.Accept()
+		if err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		if l.open {
+			l.conns[conn] = struct{}{}
+			l.mu.Unlock()
+			return &gatedConn{Conn: conn, listener: l}, nil
+		}
+		l.mu.Unlock()
+		_ = conn.Close()
+	}
+}
+
+func (l *gatedListener) setOpen(open bool) {
+	l.mu.Lock()
+	l.open = open
+	var closing []net.Conn
+	if !open {
+		for conn := range l.conns {
+			closing = append(closing, conn)
+			delete(l.conns, conn)
+		}
+	}
+	l.mu.Unlock()
+	for _, conn := range closing {
+		_ = conn.Close()
+	}
+}
+
+func (l *gatedListener) forget(conn net.Conn) {
+	l.mu.Lock()
+	delete(l.conns, conn)
+	l.mu.Unlock()
+}
+
+func (l *gatedListener) Close() error {
+	l.setOpen(false)
+	return l.inner.Close()
+}
+
+func (l *gatedListener) Addr() net.Addr { return l.inner.Addr() }
+
+type gatedConn struct {
+	net.Conn
+	listener *gatedListener
+}
+
+func (c *gatedConn) Close() error {
+	c.listener.forget(c.Conn)
+	return c.Conn.Close()
+}
 
 type staticPeerSource struct {
 	mu    sync.Mutex
@@ -254,6 +326,131 @@ func TestTask4FollowerElectedMidDrainDoesNotSelfRemove(t *testing.T) {
 	waitNodeConfiguration(t, remaining, 2, 30*time.Second)
 	assertConverged(t, remaining, remainingPeers, clusterID, 60*time.Second)
 	closeNode(t, target)
+}
+
+// Issue #7 regression: a removed follower that already missed the removal
+// entry must be caught up by the notification. Without the bounded catch-up the
+// survivor commits the removal while the target's commit index stays below it,
+// so the target's drain always times out.
+func TestTask4LaggingRemovedFollowerDrainsWithoutTimeout(t *testing.T) {
+	var targetGate *gatedListener
+	nodes, _, source := newTask4ClusterWithListenerWrap(t, config.PKIModeSharedCA, config.StorageBackendRaftBoltDB, 3, true,
+		func(i int, ln net.Listener) net.Listener {
+			if i != 2 {
+				return ln
+			}
+			targetGate = newGatedListener(ln)
+			return targetGate
+		},
+		func(_ int, cfg *config.Config, _ *raft.NodeOptions) {
+			cfg.Join.Interval = time.Hour
+			cfg.PerformanceMultiplier = 2.0
+			cfg.TLS.KeyringRotationEnabled = false
+			cfg.SnapshotInterval = time.Hour
+			cfg.SnapshotThreshold = 1 << 20
+			cfg.Autopilot.CleanupDeadServers = false
+			// Fail the best-effort final replication quickly while the target
+			// is gated so the notification budget is spent on the catch-up.
+			cfg.Transport.Timeout = 200 * time.Millisecond
+			cfg.Transport.MaxDialRetries = 1
+			cfg.Transport.DialRetryBase = 10 * time.Millisecond
+		})
+	clusterID := startTask4JoinPaused(t, nodes, source, peersFor(nodes))
+	target := nodes[2]
+	if target.node.IsLeader() {
+		transferLeadershipTo(t, target, nodes[0], nodeID(0))
+	}
+	remaining := []*testNode{nodes[0], nodes[1]}
+	remainingPeers := []discovery.Peer{peerForNode(0, nodes[0]), peerForNode(1, nodes[1])}
+	leader := leaderOf(t, remaining)
+
+	// Isolate the follower, then make it undesired. The survivor removes it
+	// while it is still running and can still drain, but missing the removal
+	// entry. The leader stops replicating to a removed server at append time,
+	// so only the notification catch-up can close the gap.
+	targetGate.setOpen(false)
+	time.Sleep(200 * time.Millisecond)
+	source.setPeers(remainingPeers...)
+
+	type reconcileOutcome struct {
+		removed []string
+		err     error
+	}
+	result := make(chan reconcileOutcome, 1)
+	go func() {
+		_, _, removed, err := leader.node.ReconcileMembership(remainingPeers, 10*time.Second)
+		result <- reconcileOutcome{removed: removed, err: err}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		configuration, err := leader.node.GetConfiguration()
+		if err != nil {
+			t.Fatalf("leader configuration: %v", err)
+		}
+		if !configurationIncludesID(configuration, nodeID(2)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("survivor did not commit the removal")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// HashiCorp makes one last best-effort replication to the removed peer
+	// before its replication goroutine stops. Keep the gate closed long enough
+	// for that attempt to fail, then reopen it for the notification catch-up.
+	time.Sleep(400 * time.Millisecond)
+	targetGate.setOpen(true)
+
+	select {
+	case outcome := <-result:
+		if outcome.err != nil {
+			t.Fatalf("survivor reconcile: %v", outcome.err)
+		}
+		if len(outcome.removed) != 1 || outcome.removed[0] != nodeID(2) {
+			t.Fatalf("survivor removed %v, want [%s]", outcome.removed, nodeID(2))
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("survivor reconcile did not return")
+	}
+
+	// The isolated target can campaign mid-removal, so leadership may move
+	// between the two survivors. Either survivor that served the removal is
+	// allowed to report the catch-up.
+	deadline = time.Now().Add(5 * time.Second)
+	for metricValue(t, remaining[0].registry, "raft_removal_catchup_sent_total", nil)+
+		metricValue(t, remaining[1].registry, "raft_removal_catchup_sent_total", nil) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("removal catch-up was not sent to the lagging target")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	start := time.Now()
+	mode, err := target.node.DrainForShutdown(drainCtx)
+	elapsed := time.Since(start)
+	cancel()
+	if err != nil {
+		t.Fatalf("lagging follower drain: %v", err)
+	}
+	if mode != raft.ShutdownScaleDown {
+		t.Fatalf("lagging follower drain mode = %q", mode)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("lagging follower drain took %s; the catch-up did not land", elapsed)
+	}
+	waitForTombstone(t, target, 5*time.Second)
+	configuration, configurationIndex := committedConfiguration(t, target, 10*time.Second)
+	if configurationIncludesID(configuration, nodeID(2)) {
+		t.Fatalf("target committed configuration still includes itself: %+v", configuration.Servers)
+	}
+	if got := tombstoneIndex(t, target); got != configurationIndex {
+		t.Fatalf("tombstone index = %d, committed configuration index = %d", got, configurationIndex)
+	}
+	closeNode(t, target)
+	waitNodeConfiguration(t, remaining, 2, 30*time.Second)
+	assertConverged(t, remaining, remainingPeers, clusterID, 60*time.Second)
 }
 
 func configurationIncludesID(configuration hraft.Configuration, id string) bool {
