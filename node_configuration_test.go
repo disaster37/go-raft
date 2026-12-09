@@ -462,6 +462,13 @@ func TestRemovalCommitProven(t *testing.T) {
 	if removalCommitProven(nil, 3, 3, "nv") {
 		t.Fatal("a nil log store was proven")
 	}
+	storeTestLog(t, logs, 5, hraft.LogCommand, []byte("command"))
+	if removalCommitProven(logs, 5, 5, "nv") {
+		t.Fatal("a committed non-configuration entry was proven as a removal")
+	}
+	if removalCommitProven(&brokenGetLogStore{LogStore: logs}, 3, 3, "nv") {
+		t.Fatal("an unreadable removal entry was proven")
+	}
 }
 
 // delayedScanLogStore makes the committed scan fail for a fixed number of

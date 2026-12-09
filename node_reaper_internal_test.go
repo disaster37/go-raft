@@ -36,6 +36,10 @@ func TestDesiredPeerReapThreshold(t *testing.T) {
 	if got := desiredPeerReapStabilization(&config.Config{}); got != 10*time.Second {
 		t.Fatalf("default stabilization = %s", got)
 	}
+	cfg.Autopilot.StabilizationTime = 3 * time.Second
+	if got := desiredPeerReapStabilization(&cfg); got != 3*time.Second {
+		t.Fatalf("explicit stabilization = %s", got)
+	}
 }
 
 func TestSelectDesiredReapCandidateNeverChoosesDesiredNode(t *testing.T) {
