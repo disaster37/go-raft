@@ -102,10 +102,18 @@ private key, so restrict access to this ServiceAccount only.
   not diverged/recovery-blocked, not draining).
 - `/livez`: always 200 while the process is alive.
 
-Call `Node.DrainForShutdown` from the preStop/termination path with a budget
-inside the real `terminationGracePeriodSeconds`, then `Close`. Drain publishes
-readiness false immediately and is terminal until `Close`; a timeout does not
-resume membership or rotation. Do not run signal-time `LeaveCluster`: ordinary
-`Close` is membership-neutral, and a removed ordinal must self-remove without a
-prior leadership transfer. The chart in `dagger-kubernetes` owns the actual
-preStop wiring; this library only exposes the bounded drain API.
+Call `Node.DrainForShutdown` from the SIGTERM/preStop path with a budget inside
+the real `terminationGracePeriodSeconds`, then `Close`. Drain publishes readiness
+false immediately and is terminal until `Close`; a timeout does not resume
+membership or rotation and never falls back to self-removal. A desired ordinal
+performs only a bounded leadership transfer. An undesired ordinal polls for
+committed absence every 100ms, transfers to a healthy desired voter at most once
+per second if it is or becomes leader, and returns `ShutdownScaleDown` only
+after the survivor commits the removal and the node persists its tombstone with
+that exact configuration index. Do not run signal-time `LeaveCluster`: ordinary
+`Close` is membership-neutral. Autopilot dead-server cleanup is desired-aware:
+with `DesiredPeers`, a server is reaped only after `desired_peer_reap_after`
+(zero derives `2 * terminationGracePeriod`) and only when it is not desired,
+is present in the committed configuration, and retained quorum is safe. The
+chart in `dagger-kubernetes` owns the actual preStop wiring; this library only
+exposes the bounded drain API.

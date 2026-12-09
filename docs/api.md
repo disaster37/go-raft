@@ -12,10 +12,12 @@ regenerate the full reference.
 - `Node.WaitForLeader`, `WaitForSelfLeadership`, `WaitForCleanState`
 - `Node.IsLeader`, `IsVoter`, `IsNonVoter`, `IsStarted`, `IsRemoved`, `IsCleanState`
 - `Node.NodeID`, `LeaderAddress`, `LeaderWithID`, `AppliedIndex`, `CommittedIndex`, `Stats`, `GetConfiguration`
-- `Node.AddVoter`, `AddNonvoter`, `RemoveServer`, `ReconcileMembership`, `StartJoinLoop`, `StepDown`, `TransferLeadership`, `LeaveCluster`
+- `Node.CommittedConfiguration() (hraft.Configuration, uint64, bool)` returns the newest log-derived configuration at or below the commit index. `available=false` means callers must not use it as membership evidence; `GetConfiguration` remains the latest, possibly uncommitted view.
+- `Node.RemoveServerAt(ctx, id, previousConfigurationIndex) (uint64, error)` waits for committed evidence. Rejects self-removal, undesired leaders, draining writers, and desired targets.
+- `Node.AddVoter`, `AddNonvoter`, `RemoveServer`, `ReconcileMembership`, `StartJoinLoop`, `StepDown`, `TransferLeadership`, `TransferLeadershipTo`, `LeaveCluster`
 - `Node.Apply`, `ApplyCommand`, `ApplyMulti`, `FSM`, `KV`, `Storage`, `TLSProvider`, `KeyringManager`, `Autopilot`, `RawRaft`
 - `NodeOptions`, `GenerationFencer`, `ReplicaCountAuthorizer`
-- Sentinel errors: `ErrNotLeader`, `ErrRaftTimeout`, `ErrNodeRemoved`, `ErrAlreadyClosed`, `ErrInvalidConfig`, `ErrBootstrapTimeout`, `ErrConflict`, `ErrNotFound`
+- Sentinel errors: `ErrNotLeader`, `ErrRaftTimeout`, `ErrNodeRemoved`, `ErrAlreadyClosed`, `ErrInvalidConfig`, `ErrBootstrapTimeout`, `ErrConflict`, `ErrNotFound`, `ErrCommittedConfigurationUnavailable`, `ErrNotDesiredLeader`, `ErrSelfRemovalForbidden`, `ErrDesiredServerRemoval`
 
 ## Package `config`
 

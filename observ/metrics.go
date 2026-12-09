@@ -40,6 +40,17 @@ type ExtendedMetricsCollector interface {
 	SetReadiness(ready bool)
 }
 
+// DesiredReaperMetricsCollector is the optional committed-membership and
+// desired-aware reaper metrics surface. It is separate from the required
+// MetricsCollector interface so existing implementations stay compatible.
+type DesiredReaperMetricsCollector interface {
+	SetCommittedConfigurationAvailable(available bool)
+	IncCommittedConfigurationScanErrors()
+	SetDesiredReaperThresholdSeconds(seconds float64)
+	IncDesiredReaperSkipped(reason string)
+	IncDesiredReaperRemovals()
+}
+
 // NoopMetrics discards every metric update.
 type NoopMetrics struct{}
 
@@ -69,6 +80,11 @@ func (NoopMetrics) SetRotationGateBlockers(int)                {}
 func (NoopMetrics) SetKeyringCacheSource(string)               {}
 func (NoopMetrics) IncCleanRejoins()                           {}
 func (NoopMetrics) SetReadiness(bool)                          {}
+func (NoopMetrics) SetCommittedConfigurationAvailable(bool)    {}
+func (NoopMetrics) IncCommittedConfigurationScanErrors()       {}
+func (NoopMetrics) SetDesiredReaperThresholdSeconds(float64)   {}
+func (NoopMetrics) IncDesiredReaperSkipped(string)             {}
+func (NoopMetrics) IncDesiredReaperRemovals()                  {}
 
 // PrometheusMetrics is the Prometheus-backed MetricsCollector.
 type PrometheusMetrics struct {
@@ -105,6 +121,12 @@ type PrometheusMetrics struct {
 	cacheSource            *prometheus.GaugeVec
 	cleanRejoins           prometheus.Counter
 	readiness              prometheus.Gauge
+
+	committedConfigurationAvailable  prometheus.Gauge
+	committedConfigurationScanErrors prometheus.Counter
+	desiredReaperThreshold           prometheus.Gauge
+	desiredReaperSkipped             *prometheus.CounterVec
+	desiredReaperRemovals            prometheus.Counter
 }
 
 // NewPrometheusMetrics creates and registers the raft metrics on reg. A nil
@@ -243,6 +265,26 @@ func NewPrometheusMetrics(reg prometheus.Registerer) *PrometheusMetrics {
 			Name: "raft_ready",
 			Help: "Whether the node is ready (1) or not (0).",
 		}),
+		committedConfigurationAvailable: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_committed_configuration_available",
+			Help: "Whether a committed configuration could be proven from retained logs (1) or not (0).",
+		}),
+		committedConfigurationScanErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "raft_committed_configuration_scan_errors_total",
+			Help: "Total transient committed-configuration log scan errors.",
+		}),
+		desiredReaperThreshold: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "raft_desired_reaper_threshold_seconds",
+			Help: "Effective no-contact threshold before a non-desired server may be reaped.",
+		}),
+		desiredReaperSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "raft_desired_reaper_skipped_total",
+			Help: "Total desired-aware reaper passes skipped by reason.",
+		}, []string{"reason"}),
+		desiredReaperRemovals: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "raft_desired_reaper_removals_total",
+			Help: "Total committed removals performed by the desired-aware reaper.",
+		}),
 	}
 	m.state = registerCollector(reg, m.state)
 	m.term = registerCollector(reg, m.term)
@@ -276,6 +318,11 @@ func NewPrometheusMetrics(reg prometheus.Registerer) *PrometheusMetrics {
 	m.cacheSource = registerCollector(reg, m.cacheSource)
 	m.cleanRejoins = registerCollector(reg, m.cleanRejoins)
 	m.readiness = registerCollector(reg, m.readiness)
+	m.committedConfigurationAvailable = registerCollector(reg, m.committedConfigurationAvailable)
+	m.committedConfigurationScanErrors = registerCollector(reg, m.committedConfigurationScanErrors)
+	m.desiredReaperThreshold = registerCollector(reg, m.desiredReaperThreshold)
+	m.desiredReaperSkipped = registerCollector(reg, m.desiredReaperSkipped)
+	m.desiredReaperRemovals = registerCollector(reg, m.desiredReaperRemovals)
 	return m
 }
 
@@ -391,4 +438,28 @@ func (m *PrometheusMetrics) SetReadiness(ready bool) {
 		return
 	}
 	m.readiness.Set(0)
+}
+
+func (m *PrometheusMetrics) SetCommittedConfigurationAvailable(available bool) {
+	if available {
+		m.committedConfigurationAvailable.Set(1)
+		return
+	}
+	m.committedConfigurationAvailable.Set(0)
+}
+
+func (m *PrometheusMetrics) IncCommittedConfigurationScanErrors() {
+	m.committedConfigurationScanErrors.Inc()
+}
+
+func (m *PrometheusMetrics) SetDesiredReaperThresholdSeconds(seconds float64) {
+	m.desiredReaperThreshold.Set(seconds)
+}
+
+func (m *PrometheusMetrics) IncDesiredReaperSkipped(reason string) {
+	m.desiredReaperSkipped.WithLabelValues(reason).Inc()
+}
+
+func (m *PrometheusMetrics) IncDesiredReaperRemovals() {
+	m.desiredReaperRemovals.Inc()
 }

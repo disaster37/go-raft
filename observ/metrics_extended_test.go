@@ -130,3 +130,36 @@ func TestExtendedMetricsValuesAndLabels(t *testing.T) {
 	noop.IncCleanRejoins()
 	noop.SetReadiness(true)
 }
+
+func TestDesiredReaperMetricsValuesAndLabels(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewPrometheusMetrics(reg)
+
+	m.SetCommittedConfigurationAvailable(true)
+	requireMetric(t, reg, "raft_committed_configuration_available", nil, 1)
+	m.SetCommittedConfigurationAvailable(false)
+	requireMetric(t, reg, "raft_committed_configuration_available", nil, 0)
+
+	m.IncCommittedConfigurationScanErrors()
+	m.IncCommittedConfigurationScanErrors()
+	requireMetric(t, reg, "raft_committed_configuration_scan_errors_total", nil, 2)
+
+	m.SetDesiredReaperThresholdSeconds(120)
+	requireMetric(t, reg, "raft_desired_reaper_threshold_seconds", nil, 120)
+
+	m.IncDesiredReaperSkipped("not_leader")
+	m.IncDesiredReaperSkipped("not_leader")
+	m.IncDesiredReaperSkipped("contact_recent")
+	requireMetric(t, reg, "raft_desired_reaper_skipped_total", map[string]string{"reason": "not_leader"}, 2)
+	requireMetric(t, reg, "raft_desired_reaper_skipped_total", map[string]string{"reason": "contact_recent"}, 1)
+
+	m.IncDesiredReaperRemovals()
+	requireMetric(t, reg, "raft_desired_reaper_removals_total", nil, 1)
+
+	noop := NoopMetrics{}
+	noop.SetCommittedConfigurationAvailable(true)
+	noop.IncCommittedConfigurationScanErrors()
+	noop.SetDesiredReaperThresholdSeconds(1)
+	noop.IncDesiredReaperSkipped("desired_read")
+	noop.IncDesiredReaperRemovals()
+}

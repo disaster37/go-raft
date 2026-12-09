@@ -12,6 +12,8 @@ import (
 
 	hraft "github.com/hashicorp/raft"
 
+	"github.com/disaster37/go-raft/autopilot"
+	"github.com/disaster37/go-raft/config"
 	"github.com/disaster37/go-raft/discovery"
 	"github.com/disaster37/go-raft/keyring"
 	"github.com/disaster37/go-raft/observ"
@@ -39,7 +41,8 @@ func (n *Node) AddNonvoter(id, address string, timeout time.Duration) error {
 	return nil
 }
 
-// RemoveServer removes a member. Leader-only.
+// RemoveServer removes a member. Leader-only. It does not wait for committed
+// evidence of the removal; managed code should use RemoveServerAt.
 func (n *Node) RemoveServer(id string, timeout time.Duration) error {
 	if n.raft == nil {
 		return ErrAlreadyClosed
@@ -50,10 +53,162 @@ func (n *Node) RemoveServer(id string, timeout time.Duration) error {
 	return nil
 }
 
+// RemoveServerAt removes id using HashiCorp's previous-configuration-index
+// guard and returns success only after a log-derived committed configuration at
+// or after the removal index excludes id. Self-removal, undesired leaders,
+// draining writers, and currently desired targets are rejected.
+func (n *Node) RemoveServerAt(ctx context.Context, id string, previousConfigurationIndex uint64) (uint64, error) {
+	if n.raft == nil {
+		return 0, ErrAlreadyClosed
+	}
+	if n.draining.Load() {
+		return 0, fmt.Errorf("remove server %s: node is draining", id)
+	}
+	if !n.IsLeader() {
+		return 0, ErrNotLeader
+	}
+	if id == n.nodeID {
+		return 0, ErrSelfRemovalForbidden
+	}
+	if n.desired != nil {
+		desired, _, err := n.refreshDesiredPeers(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("remove server %s: refresh desired peers: %w", id, err)
+		}
+		if !n.selfInPeers(desired) {
+			return 0, ErrNotDesiredLeader
+		}
+		if n.peerInPeers(desired, id) {
+			return 0, ErrDesiredServerRemoval
+		}
+	}
+	configuration, _, available := n.CommittedConfiguration()
+	if !available {
+		if err := n.appendConfigurationCheckpoint(ctx); err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrCommittedConfigurationUnavailable, err)
+		}
+		configuration, _, available = n.CommittedConfiguration()
+		if !available {
+			return 0, ErrCommittedConfigurationUnavailable
+		}
+	}
+	targetAddress := ""
+	for _, server := range configuration.Servers {
+		if string(server.ID) == id {
+			targetAddress = string(server.Address)
+			break
+		}
+	}
+
+	timeout := 10 * time.Second
+	if n.cfg != nil && n.cfg.Join.ReconcileTimeout > 0 {
+		timeout = n.cfg.Join.ReconcileTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, ctx.Err()
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
+	}
+	future := n.raft.RemoveServer(hraft.ServerID(id), previousConfigurationIndex, timeout)
+	if err := future.Error(); err != nil {
+		return 0, fmt.Errorf("remove server %s: %w", id, err)
+	}
+	removalIndex := future.Index()
+	if removalIndex == 0 {
+		return 0, fmt.Errorf("remove server %s: missing removal index", id)
+	}
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		configuration, configurationIndex, available := n.CommittedConfiguration()
+		if available && configurationIndex >= removalIndex && !configurationIncludesServer(configuration, id) {
+			n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex)
+			return removalIndex, nil
+		}
+		// The RemoveServer future resolves only once the entry at removalIndex
+		// is committed, so that entry is direct committed evidence even when a
+		// concurrent configuration change (for example a scale-up re-adding
+		// the target) has already become the newest committed configuration.
+		// Without this exit the poll above could never terminate.
+		if n.backend != nil && removalCommitProven(n.backend.LogStore(), n.raft.CommitIndex(), removalIndex, id) {
+			n.notifyRemovalCommit(ctx, id, targetAddress, removalIndex)
+			return removalIndex, nil
+		}
+		select {
+		case <-ctx.Done():
+			return removalIndex, fmt.Errorf("confirm committed removal for %s at index %d: %w", id, removalIndex, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// removalCommitProven reports whether the log entry at removalIndex is a
+// configuration entry at or below commitIndex that excludes id. It is the
+// direct log-derived proof behind a committed removal, independent of whatever
+// newer configuration entries may exist.
+func removalCommitProven(logs hraft.LogStore, commitIndex, removalIndex uint64, id string) bool {
+	if logs == nil || removalIndex == 0 || commitIndex < removalIndex {
+		return false
+	}
+	var entry hraft.Log
+	if err := logs.GetLog(removalIndex, &entry); err != nil {
+		return false
+	}
+	if entry.Type != hraft.LogConfiguration || entry.Index != removalIndex {
+		return false
+	}
+	return !configurationIncludesServer(hraft.DecodeConfiguration(entry.Data), id)
+}
+
+func configurationIncludesServer(configuration hraft.Configuration, id string) bool {
+	for _, server := range configuration.Servers {
+		if string(server.ID) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TransferLeadershipTo transfers leadership to the given voter. Not being the
+// leader is a successful no-op; transferring to self is an error.
+func (n *Node) TransferLeadershipTo(ctx context.Context, id, address string) error {
+	if n.raft == nil {
+		return ErrAlreadyClosed
+	}
+	if id == n.nodeID {
+		return fmt.Errorf("transfer leadership: refusing to transfer to self")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !n.IsLeader() {
+		return nil
+	}
+	if err := n.raft.LeadershipTransferToServer(hraft.ServerID(id), hraft.ServerAddress(address)).Error(); err != nil {
+		if errors.Is(err, hraft.ErrNotLeader) {
+			return nil
+		}
+		return fmt.Errorf("transfer leadership to %s: %w", id, err)
+	}
+	if n.metrics != nil {
+		n.metrics.IncLeadershipTransfers()
+	}
+	return nil
+}
+
 // ReconcileMembership makes the cluster configuration match desired. It
 // performs at most one mutation per call so the caller always re-reads both the
 // desired set and the committed configuration before the next step.
 func (n *Node) ReconcileMembership(desired []discovery.Peer, timeout time.Duration) (added, updated, removed []string, err error) {
+	return n.reconcileMembership(context.Background(), desired, timeout)
+}
+
+func (n *Node) reconcileMembership(ctx context.Context, desired []discovery.Peer, timeout time.Duration) (added, updated, removed []string, err error) {
 	if !n.IsLeader() {
 		return nil, nil, nil, ErrNotLeader
 	}
@@ -65,12 +220,21 @@ func (n *Node) ReconcileMembership(desired []discovery.Peer, timeout time.Durati
 		return nil, nil, nil, err
 	}
 	sortPeersByOrdinal(desired)
+	if !n.selfInPeers(desired) {
+		return nil, nil, nil, ErrNotDesiredLeader
+	}
 	n.clusterTransitionMu.Lock()
 	defer n.clusterTransitionMu.Unlock()
 
-	current, err := n.GetConfiguration()
-	if err != nil {
-		return nil, nil, nil, err
+	current, configurationIndex, available := n.CommittedConfiguration()
+	if !available {
+		if err := n.appendConfigurationCheckpoint(ctx); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %v", ErrCommittedConfigurationUnavailable, err)
+		}
+		current, configurationIndex, available = n.CommittedConfiguration()
+		if !available {
+			return nil, nil, nil, ErrCommittedConfigurationUnavailable
+		}
 	}
 	currentByID := make(map[string]hraft.Server, len(current.Servers))
 	for _, srv := range current.Servers {
@@ -149,7 +313,7 @@ func (n *Node) ReconcileMembership(desired []discovery.Peer, timeout time.Durati
 	if err := n.ensureRemovalSafe(current, currentByID[id]); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := n.RemoveServer(id, timeout); err != nil {
+	if _, err := n.RemoveServerAt(ctx, id, configurationIndex); err != nil {
 		return nil, nil, nil, err
 	}
 	return nil, nil, []string{id}, nil
@@ -334,8 +498,15 @@ func (n *Node) startJoinLoop(ctx context.Context) {
 			}); ok {
 				obs.SetDesiredPeers(generation, len(desired))
 			}
-			added, updated, removed, err := n.ReconcileMembership(desired, n.cfg.Join.ReconcileTimeout)
-			if err != nil && !errors.Is(err, ErrNotLeader) {
+			added, updated, removed, err := n.reconcileMembership(ctx, desired, n.cfg.Join.ReconcileTimeout)
+			if err != nil {
+				if errors.Is(err, ErrNotLeader) {
+					continue
+				}
+				if errors.Is(err, ErrNotDesiredLeader) {
+					n.transferLeadershipToDesiredBounded(ctx, desired)
+					continue
+				}
 				n.metrics.IncJoinFailures()
 				n.logger.Warn("reconcile membership failed", map[string]any{"error": err.Error()})
 				continue
@@ -379,17 +550,22 @@ func (n *Node) startRemovedChecker(ctx context.Context) {
 				n.wasMember.Store(true)
 				continue
 			}
-			if n.wasMember.Load() && n.IsRemoved() && !n.removed.Swap(true) {
-				if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok && !n.draining.Load() {
-					extended.SetDrainMode(string(ShutdownObservedRemoval), 0)
-				}
-				n.logger.Warn("node removed from cluster", map[string]any{"node_id": n.nodeID})
-				if err := n.persistTombstone(); err != nil {
-					n.logger.Warn("persist removal tombstone failed", map[string]any{"error": err.Error()})
-				}
-				if n.opts.RemovedCallback != nil {
-					n.opts.RemovedCallback()
-				}
+			if !n.wasMember.Load() || n.removed.Load() {
+				continue
+			}
+			configurationIndex, removed, available := n.committedSelfRemoval()
+			if !available || !removed || n.removed.Swap(true) {
+				continue
+			}
+			if extended, ok := n.metrics.(observ.ExtendedMetricsCollector); ok && !n.draining.Load() {
+				extended.SetDrainMode(string(ShutdownObservedRemoval), 0)
+			}
+			n.logger.Warn("node removed from cluster", map[string]any{"node_id": n.nodeID})
+			if err := n.persistTombstone(configurationIndex); err != nil {
+				n.logger.Warn("persist removal tombstone failed", map[string]any{"error": err.Error()})
+			}
+			if n.opts.RemovedCallback != nil {
+				n.opts.RemovedCallback()
 			}
 		}
 	}
@@ -476,5 +652,361 @@ func (n *Node) LeaveCluster(ctx context.Context, timeout time.Duration) error {
 		return fmt.Errorf("leave cluster: %w", err)
 	}
 	n.logger.Info("left raft cluster", map[string]any{"node_id": n.nodeID})
+	return nil
+}
+
+// desiredPeerReapThreshold returns the effective no-contact age for managed
+// dead-server reaping. Zero derives twice the termination grace period.
+func desiredPeerReapThreshold(cfg *config.Config) time.Duration {
+	if cfg != nil && cfg.Autopilot.DesiredPeerReapAfter > 0 {
+		return cfg.Autopilot.DesiredPeerReapAfter
+	}
+	grace := 60 * time.Second
+	if cfg != nil && cfg.TerminationGracePeriod > 0 {
+		grace = cfg.TerminationGracePeriod
+	}
+	return 2 * grace
+}
+
+func desiredPeerReapStabilization(cfg *config.Config) time.Duration {
+	if cfg != nil && cfg.Autopilot.StabilizationTime > 0 {
+		return cfg.Autopilot.StabilizationTime
+	}
+	return 10 * time.Second
+}
+
+// selectDesiredReapCandidate chooses only the highest-ordinal committed
+// candidate that is absent from the desired set and strictly older than the
+// contact threshold. Unknown contact, self, and desired candidates are never
+// eligible.
+func selectDesiredReapCandidate(
+	candidates []hraft.ServerID,
+	desired []discovery.Peer,
+	configuration hraft.Configuration,
+	contact func(hraft.ServerID) (*autopilot.FollowerState, bool),
+	selfID string,
+	now time.Time,
+	threshold time.Duration,
+) (hraft.Server, string, bool) {
+	desiredByID := make(map[string]struct{}, len(desired))
+	for _, peer := range desired {
+		desiredByID[peer.ID] = struct{}{}
+	}
+	committedByID := make(map[string]hraft.Server, len(configuration.Servers))
+	for _, server := range configuration.Servers {
+		committedByID[string(server.ID)] = server
+	}
+	ordered := append([]hraft.ServerID(nil), candidates...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return peerOrdinalGreater(string(ordered[i]), string(ordered[j]))
+	})
+
+	sawRecent, sawUnknown := false, false
+	for _, candidate := range ordered {
+		id := string(candidate)
+		if id == selfID {
+			continue
+		}
+		server, present := committedByID[id]
+		if !present {
+			continue
+		}
+		if _, isDesired := desiredByID[id]; isDesired {
+			continue
+		}
+		state, ok := contact(candidate)
+		if !ok || state == nil {
+			sawUnknown = true
+			continue
+		}
+		if state.LastHeartbeat.IsZero() || state.LastHeartbeat.After(now) {
+			sawRecent = true
+			continue
+		}
+		if now.Sub(state.LastHeartbeat) <= threshold {
+			sawRecent = true
+			continue
+		}
+		return server, "", true
+	}
+	if sawUnknown {
+		return hraft.Server{}, "not_configured", false
+	}
+	if sawRecent {
+		return hraft.Server{}, "contact_recent", false
+	}
+	return hraft.Server{}, "not_desired", false
+}
+
+func (n *Node) recordReapSkip(reason string) {
+	if metrics, ok := n.metrics.(observ.DesiredReaperMetricsCollector); ok {
+		metrics.IncDesiredReaperSkipped(reason)
+	}
+}
+
+// reapDesiredDeadServers is the Node-owned dead-server handler. It is invoked
+// by autopilot without the autopilot mutex held and performs at most one
+// committed removal.
+func (n *Node) reapDesiredDeadServers(ctx context.Context, candidates []hraft.ServerID) error {
+	if n == nil {
+		return nil
+	}
+	if n.desired == nil {
+		n.recordReapSkip("not_configured")
+		return nil
+	}
+	if !n.IsLeader() {
+		n.recordReapSkip("not_leader")
+		return nil
+	}
+	if n.draining.Load() {
+		n.recordReapSkip("draining")
+		return nil
+	}
+	threshold := desiredPeerReapThreshold(n.cfg)
+	if metrics, ok := n.metrics.(observ.DesiredReaperMetricsCollector); ok {
+		metrics.SetDesiredReaperThresholdSeconds(threshold.Seconds())
+	}
+	timeout := 10 * time.Second
+	if n.cfg != nil && n.cfg.Join.ReconcileTimeout > 0 {
+		timeout = n.cfg.Join.ReconcileTimeout
+	}
+	boundedCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	desired, _, err := n.refreshDesiredPeers(boundedCtx)
+	if err != nil {
+		n.recordReapSkip("desired_read")
+		n.loggerForConfiguration().Warn("desired-aware reaper: refresh desired peers failed", map[string]any{"error": err.Error()})
+		return nil
+	}
+	if !n.selfInPeers(desired) {
+		n.recordReapSkip("not_desired")
+		return nil
+	}
+	configuration, _, available := n.CommittedConfiguration()
+	if !available {
+		n.recordReapSkip("unavailable")
+		return nil
+	}
+	ap := n.autopilotPtr.Load()
+	if ap == nil {
+		n.recordReapSkip("not_configured")
+		return nil
+	}
+	target, reason, ok := selectDesiredReapCandidate(candidates, desired, configuration, ap.GetFollowerState, n.nodeID, time.Now(), threshold)
+	if !ok {
+		n.recordReapSkip(reason)
+		return nil
+	}
+	if err := n.ensureRemovalSafe(configuration, target); err != nil {
+		n.recordReapSkip("unsafe")
+		n.loggerForConfiguration().Debug("desired-aware reaper: retained quorum is unsafe", map[string]any{"target": string(target.ID), "error": err.Error()})
+		return nil
+	}
+
+	n.clusterTransitionMu.Lock()
+	defer n.clusterTransitionMu.Unlock()
+
+	if stabilization := desiredPeerReapStabilization(n.cfg); !n.lastDesiredReap.IsZero() && time.Since(n.lastDesiredReap) < stabilization {
+		n.recordReapSkip("stabilizing")
+		return nil
+	}
+	if !n.IsLeader() {
+		n.recordReapSkip("not_leader")
+		return nil
+	}
+	if n.draining.Load() {
+		n.recordReapSkip("draining")
+		return nil
+	}
+	desired, _, err = n.refreshDesiredPeers(boundedCtx)
+	if err != nil {
+		n.recordReapSkip("desired_read")
+		n.loggerForConfiguration().Warn("desired-aware reaper: refresh desired peers failed", map[string]any{"error": err.Error()})
+		return nil
+	}
+	if !n.selfInPeers(desired) || n.peerInPeers(desired, string(target.ID)) {
+		n.recordReapSkip("not_desired")
+		return nil
+	}
+	configuration, configurationIndex, available := n.CommittedConfiguration()
+	if !available {
+		n.recordReapSkip("unavailable")
+		return nil
+	}
+	target, reason, ok = selectDesiredReapCandidate(candidates, desired, configuration, ap.GetFollowerState, n.nodeID, time.Now(), threshold)
+	if !ok {
+		n.recordReapSkip(reason)
+		return nil
+	}
+	if err := n.ensureRemovalSafe(configuration, target); err != nil {
+		n.recordReapSkip("unsafe")
+		n.loggerForConfiguration().Warn("desired-aware reaper: retained quorum became unsafe", map[string]any{"target": string(target.ID), "error": err.Error()})
+		return nil
+	}
+
+	if n.metrics != nil {
+		n.metrics.IncDeadServersDetected()
+	}
+	removalIndex, err := n.RemoveServerAt(boundedCtx, string(target.ID), configurationIndex)
+	if err != nil {
+		n.recordReapSkip("unsafe")
+		n.loggerForConfiguration().Warn("desired-aware reaper: committed removal failed", map[string]any{"target": string(target.ID), "error": err.Error()})
+		return nil
+	}
+	n.lastDesiredReap = time.Now()
+	if metrics, ok := n.metrics.(observ.DesiredReaperMetricsCollector); ok {
+		metrics.IncDesiredReaperRemovals()
+	}
+	if metrics, ok := n.metrics.(interface {
+		ObserveMembershipTransition(action string, count int)
+	}); ok {
+		metrics.ObserveMembershipTransition("remove", 1)
+	}
+	n.loggerForConfiguration().Info("desired-aware reaper committed removal", map[string]any{
+		"node_id":             string(target.ID),
+		"configuration_index": configurationIndex,
+		"removal_index":       removalIndex,
+		"reap_after_seconds":  threshold.Seconds(),
+	})
+	return nil
+}
+
+// notifyRemovalCommit sends a final commit notification to a just-removed live
+// peer. HashiCorp stops replicating to a removed server as soon as the removal
+// entry is appended, so nothing else can ever advance that server's commit
+// index; without this notification the departing process cannot prove committed
+// absence from its own log. The request is structurally identical to a leader
+// heartbeat: no entries, the true term of the entry preceding the removal, and
+// the genuinely committed removal index as LeaderCommitIndex. The receiving side
+// processes it through its normal Raft RPC pipeline, so a stale term is
+// rejected, the commit advance is bounded by the target's own last index, and
+// no log mutation happens when the previous-index check fails. The final
+// replication of the removal entry may still be in flight when the first
+// notification arrives, so the loop retries until the target's last index
+// actually covers the removal entry; the whole attempt is bounded by one
+// second, and an unreachable target is simply skipped.
+func (n *Node) notifyRemovalCommit(ctx context.Context, id, address string, removalIndex uint64) {
+	if n.transport == nil || address == "" || removalIndex == 0 {
+		return
+	}
+	notifyCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	prevIndex := removalIndex - 1
+	prevTerm := uint64(0)
+	if prevIndex > 0 && n.backend != nil {
+		var previous hraft.Log
+		if err := n.backend.LogStore().GetLog(prevIndex, &previous); err != nil {
+			// The preceding entry may already be compacted away. An empty
+			// prefix is still a valid no-entry AppendEntries (fresh followers
+			// receive those from real leaders), and the commit advance stays
+			// bounded by the target's own last index either way.
+			prevIndex = 0
+			prevTerm = 0
+		} else {
+			prevTerm = previous.Term
+		}
+	}
+	for {
+		if notifyCtx.Err() != nil {
+			return
+		}
+		request := &hraft.AppendEntriesRequest{
+			RPCHeader: hraft.RPCHeader{
+				ProtocolVersion: hraft.ProtocolVersionMax,
+				ID:              []byte(n.nodeID),
+				Addr:            []byte(n.advertise),
+			},
+			Term:              n.currentTerm(),
+			PrevLogEntry:      prevIndex,
+			PrevLogTerm:       prevTerm,
+			LeaderCommitIndex: removalIndex,
+		}
+		done := make(chan hraft.AppendEntriesResponse, 1)
+		go func() {
+			var response hraft.AppendEntriesResponse
+			if err := n.transport.AppendEntries(hraft.ServerID(id), hraft.ServerAddress(address), request, &response); err != nil {
+				done <- hraft.AppendEntriesResponse{}
+				return
+			}
+			done <- response
+		}()
+		select {
+		case response := <-done:
+			// Success alone is not enough. The response's LastLog is the
+			// target's last index before processing this request: if the
+			// final replication of the removal entry has not landed yet, the
+			// commit advance was bounded by that older index and no further
+			// AppendEntries will arrive. Keep retrying until the target
+			// actually holds the removal entry.
+			if response.Success && response.LastLog >= removalIndex {
+				return
+			}
+		case <-notifyCtx.Done():
+			return
+		}
+		select {
+		case <-notifyCtx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// appendConfigurationCheckpoint re-appends the leader's current latest
+// configuration as a fresh log entry. It is used only when retained logs have
+// compacted away every configuration entry, which otherwise makes the
+// committed view permanently unavailable and blocks all membership progress.
+// The checkpoint does not remove anyone and the committed view is still
+// derived exclusively from logs.
+func (n *Node) appendConfigurationCheckpoint(ctx context.Context) error {
+	if n.raft == nil {
+		return ErrAlreadyClosed
+	}
+	if !n.IsLeader() {
+		return ErrNotLeader
+	}
+	latest, err := n.GetConfiguration()
+	if err != nil {
+		return err
+	}
+	var self *hraft.Server
+	for i := range latest.Servers {
+		if string(latest.Servers[i].ID) == n.nodeID {
+			self = &latest.Servers[i]
+			break
+		}
+	}
+	if self == nil {
+		return fmt.Errorf("self is absent from the latest configuration")
+	}
+	timeout := 10 * time.Second
+	if n.cfg != nil && n.cfg.Join.ReconcileTimeout > 0 {
+		timeout = n.cfg.Join.ReconcileTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ctx.Err()
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
+	}
+	var future hraft.IndexFuture
+	if self.Suffrage == hraft.Nonvoter {
+		future = n.raft.AddNonvoter(self.ID, self.Address, 0, timeout)
+	} else {
+		future = n.raft.AddVoter(self.ID, self.Address, 0, timeout)
+	}
+	if err := future.Error(); err != nil {
+		return fmt.Errorf("append configuration checkpoint: %w", err)
+	}
+	n.loggerForConfiguration().Info("committed configuration was compacted; appended a membership checkpoint", map[string]any{
+		"node_id":                        n.nodeID,
+		"configuration_checkpoint_index": future.Index(),
+	})
 	return nil
 }

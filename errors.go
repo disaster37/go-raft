@@ -29,4 +29,14 @@ var (
 	// ErrRecoveryUnauthorized is returned when recovery is requested but the
 	// authoritative replica count is unavailable or not 1.
 	ErrRecoveryUnauthorized = errors.New("raft: recovery is not authorized")
+	// ErrCommittedConfigurationUnavailable is returned when the committed
+	// membership cannot be proven from retained logs.
+	ErrCommittedConfigurationUnavailable = errors.New("raft: committed configuration is unavailable")
+	// ErrNotDesiredLeader is returned when the leader is absent from the fresh
+	// desired peer set.
+	ErrNotDesiredLeader = errors.New("raft: leader is not in the desired peer set")
+	// ErrSelfRemovalForbidden is returned when a node attempts to remove itself.
+	ErrSelfRemovalForbidden = errors.New("raft: a node must not remove itself")
+	// ErrDesiredServerRemoval is returned when a removal targets a desired peer.
+	ErrDesiredServerRemoval = errors.New("raft: refusing to remove a desired server")
 )

@@ -32,7 +32,14 @@ pre-cluster bootstrap and phased key rotation patterns from HashiCorp Vault.
 - **Built-in FSMs**: in-memory and Bolt-backed transactional KV with atomic
   `set-multi`, plus an envelope FSM for system state.
 - **Autopilot**: follower health and applied-index tracking, dead-server
-  cleanup with quorum and stabilization guards.
+  cleanup with quorum and stabilization guards. With a live desired peer source,
+  reaping is desired-aware: a desired server is never removed, a non-desired
+  server is removed only after `2 * termination_grace_period` without contact by
+  default, and only one highest-ordinal committed removal runs at a time.
+- **Committed membership and observation-only drain**: lifecycle decisions read
+  the newest configuration entry at or below the commit index, never the
+  possibly uncommitted latest view. A draining node transfers leadership to a
+  desired survivor instead of removing itself.
 - **HTTP helpers**: `/readyz`, `/startup`, `/livez`, and mTLS leader
   forwarding with loop prevention.
 - **At-rest encryption**: AES-256-GCM `Sealer` with key rotation and lazy

@@ -30,6 +30,18 @@ date, tag, or version approval is implied.
   cluster replacement, and settled-SharedCA-only rollback.
 - Deterministic opaque bootstrap key IDs derived from the bootstrap CA
   certificate; rotated keys keep random IDs.
+- `Node.CommittedConfiguration` (log-derived committed membership with
+  per-commit caching and clones), `Node.RemoveServerAt` (indexed removal with
+  committed proof), and `Node.TransferLeadershipTo` (targeted transfer).
+- `autopilot.desired_peer_reap_after`: zero derives
+  `2 * termination_grace_period` (120s for a 60s grace); positive values below
+  that minimum are rejected.
+- Optional committed-view and desired-reaper metrics:
+  `raft_committed_configuration_available`,
+  `raft_committed_configuration_scan_errors_total`,
+  `raft_desired_reaper_threshold_seconds`,
+  `raft_desired_reaper_skipped_total{reason}`, and
+  `raft_desired_reaper_removals_total`.
 
 ### Fixed
 
@@ -51,6 +63,17 @@ date, tag, or version approval is implied.
   error or restore readiness on stale trust.
 - Torn or stale `leaf.pem`/legacy leaf pairs self-repair instead of wedging
   startup.
+- Issue #4: a node that becomes leader while already draining transfers to a
+  healthy desired survivor instead of removing itself. `DrainForShutdown` never
+  mutates membership, and a leader-side commit notification lets the departing
+  process prove committed absence.
+- Removal, drain, reconciliation, and reaping fail closed when a compacted log
+  cannot prove committed membership. A leader re-appends an identical
+  membership checkpoint to recover from losing its only configuration entry,
+  and readiness may fall back to the latest configuration for positive local
+  membership after snapshot restore.
+- `DesiredPeers` no longer disables dead-server cleanup. Managed reaping is
+  desired-aware, committed, highest-ordinal-only, and one-at-a-time.
 
 ### Changed
 
@@ -74,6 +97,10 @@ date, tag, or version approval is implied.
   bounded to 64 KiB with trailing-payload rejection.
 - Snapshots fail closed on keyring restore installation errors, and FSM
   restore remains the process/pod retry boundary.
+- `DrainForShutdown` returns `ShutdownScaleDown` only after committed absence
+  and tombstone persistence; the tombstone records the exact committed
+  configuration index. Undesired drains poll every 100ms and retry targeted
+  transfer at most once per second. Ordinary `Close` remains membership-neutral.
 
 ## [0.1.0] - 2026-11-05
 

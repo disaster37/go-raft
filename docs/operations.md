@@ -10,14 +10,33 @@ start with no Raft state and receive a snapshot/log replay from the leader.
 
 ## Scaling down
 
-Decrease the StatefulSet `spec.replicas`. The leader removes peers that are no
-longer desired in descending ordinal order, and only when the retained voters
-can still commit the new configuration. For graceful termination, call
-`Node.DrainForShutdown` from the preStop/termination path. It marks the node
-unready, performs only a bounded leadership transfer when the ordinal remains
-desired, and for a removed ordinal removes itself without transferring first.
-Drain is terminal until `Close`; an ordinary `Close` never changes membership.
-Do not call signal-time `LeaveCluster` as the shutdown path.
+Decrease the StatefulSet `spec.replicas`. The desired leader removes peers that
+are no longer desired in descending ordinal order, one committed removal per
+pass, and only when the retained voters can still commit the new configuration.
+For graceful termination, call `Node.DrainForShutdown` from the
+preStop/termination path. It marks the node unready, performs only a bounded
+targeted leadership transfer when the ordinal remains desired, and for an
+undesired ordinal waits for the live desired leader to commit the removal. A
+draining leader—including one elected mid-drain—transfers to a healthy desired
+voter; it never removes itself. Drain is terminal until `Close`; an ordinary
+`Close` never changes membership. Do not call signal-time `LeaveCluster` as the
+shutdown path.
+
+Committed membership is read from retained logs, never from the latest
+(uncommitted) configuration. If compaction hides every configuration entry the
+view is unavailable, and drain/removal/reaping fail closed. A leader that has
+compacted its only configuration entry appends an identical membership
+checkpoint before resuming reconciliation.
+
+Autopilot dead-server cleanup is desired-aware when `DesiredPeers` is set. A
+desired server is never reaped, regardless of crash duration. A non-desired
+server is eligible only when its contact age is strictly greater than
+`autopilot.desired_peer_reap_after` (zero derives
+`2 * termination_grace_period`), it is present in the committed configuration,
+and the retained voters still have quorum. Only the highest-ordinal eligible
+server is removed, one at a time, after the stabilization interval. The legacy
+`dead_server_last_contact_threshold` (24h) remains the fallback without a live
+desired source.
 
 ## Single-node recovery
 
@@ -69,6 +88,11 @@ Key metrics:
 - `raft_tls_keyring_rotations_total{status}`
 - `raft_drain_mode{mode}`, `raft_dead_servers_detected_total`,
   `raft_dial_retries_total`
+- `raft_committed_configuration_available`,
+  `raft_committed_configuration_scan_errors_total`
+- `raft_desired_reaper_threshold_seconds`,
+  `raft_desired_reaper_skipped_total{reason}`,
+  `raft_desired_reaper_removals_total`
 
 Alert on:
 
@@ -80,6 +104,12 @@ Alert on:
 - `raft_tls_keyring_install_failures_total` increasing or `raft_ready == 0`
   after drain, close, or a failed installation
 - follower heartbeat age above the dead-server threshold
+- `raft_committed_configuration_available == 0` while membership changes are
+  pending, or a rising `raft_committed_configuration_scan_errors_total`
+- unexpected `raft_desired_reaper_removals_total` growth, especially while a
+  scale operation or partition is in progress
+- `raft_drain_mode{mode="timeout"}` after a scale-down: the survivor did not
+  commit the removal inside the drain budget
 
 Readiness is false from the moment drain starts and remains false through a
 drain timeout; `Close` publishes false as well. A failed keyring install keeps

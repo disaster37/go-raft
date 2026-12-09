@@ -11,24 +11,68 @@ source is wired. The leader reconciles one server at a time:
 4. remove undesired servers in descending order, one committed removal per pass,
    only when the retained voters can still commit the new configuration.
 
-`NodeOptions.DesiredPeers` supplies this set. When set, autopilot dead-server
-cleanup is disabled; autopilot keeps health/metrics only. API read failures
-never shrink membership.
+`NodeOptions.DesiredPeers` supplies this set. API read failures never shrink
+membership.
+
+Dead-server reaping is a separate, slower safety net. With a live desired source
+it removes only the highest-ordinal committed server that is absent from a fresh
+desired read, is not this leader, and has no autopilot contact for strictly
+longer than `autopilot.desired_peer_reap_after` (zero derives
+`2 * termination_grace_period`, 120s by default). A desired server is never
+reaped no matter how long it is unreachable. The legacy
+`autopilot.dead_server_last_contact_threshold` (24h) still applies when no live
+desired source is configured. The autopilot callback releases its own lock
+before invoking the Node handler; the handler re-checks desired, committed,
+contact, leader, drainage, and retained quorum under `clusterTransitionMu`, then
+performs at most one committed removal per stabilization interval.
+
+## Committed membership
+
+`Node.CommittedConfiguration` returns the newest `LogConfiguration` entry at or
+below the local commit index. It never substitutes `GetConfiguration`, latest
+stats, or snapshot metadata. Completed scans are cached per commit index and
+returned as clones; transient log-read errors are retried rather than cached.
+When compaction hides every configuration entry the result is
+`available=false`. Removal, drain, and reaping fail closed on that result.
+A leader that has compacted away its only configuration entry appends a
+membership checkpoint (an identical self re-add) so progress can resume; the
+committed proof is still read from the new log entry. After snapshot restore,
+`IsVoter`/`IsNonVoter` may use the latest configuration for readiness liveness
+only; absence is never inferred from it.
+
+`RemoveServerAt` uses HashiCorp's previous-configuration-index guard and returns
+success only after committed evidence excludes the target (or the log entry at
+the returned removal index itself is proven committed and excludes it). When the
+target is live, the leader sends a bounded final commit notification — a
+no-entry AppendEntries retried until the target's log covers the removal entry
+— so the departing process can prove its own committed absence without
+inferring it from the uncommitted latest view. An unreachable target is simply
+skipped and its drain fails closed.
 
 ## Drain and retained PVCs
 
 `DrainForShutdown` marks the node unready and stops new transitions. If the
-ordinal is still desired it performs only a bounded leadership transfer. If the
-ordinal is undesired it removes itself while leader (no transfer first) or
-waits for the live leader to remove it, then persists a removal tombstone
-(`removed.json`: cluster ID, node ID, removal index) and returns
-`ShutdownScaleDown`. Ordinary `Close` never changes membership.
+ordinal is still desired it makes one best-effort bounded transfer to a healthy
+desired voter and returns `ShutdownRestart`; it never changes membership. If the
+ordinal is undesired it only observes committed absence. A leader at entry, or
+one elected mid-drain, offers a bounded targeted transfer at most once per
+second to the lowest-ordinal healthy desired voter. The survivor's reconciler
+commits the removal. Only after the departing node observes committed absence
+does it persist a removal tombstone (`removed.json`: cluster ID, node ID, exact
+configuration index) and return `ShutdownScaleDown`. Ordinary `Close` never
+changes membership, and drain has no self-removal fallback.
 
 Drain is terminal until `Close`: a timeout or error does not reset the state,
 readiness stays false, and membership/rotation transitions remain stopped.
 Readiness is also published false immediately on shutdown start, on `Close`, and
 on a keyring installation failure. Terminal drain metrics distinguish restart,
-scale-down, observed removal, error, and timeout.
+scale-down, observed removal, error, and timeout. Committed-view availability,
+scan errors, the effective reap threshold, reap skip reasons, and successful
+reaps are exported as `raft_committed_configuration_available`,
+`raft_committed_configuration_scan_errors_total`,
+`raft_desired_reaper_threshold_seconds`,
+`raft_desired_reaper_skipped_total{reason}`, and
+`raft_desired_reaper_removals_total`.
 
 A tombstoned PVC that starts in a desired ordinal performs an automatic clean
 rejoin before TLS/Raft startup: Raft state, FSM state, keyring cache, and derived

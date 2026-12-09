@@ -356,7 +356,7 @@ func newTombstoneCoverageNode(t *testing.T, desired discovery.DesiredPeerSource)
 	if err := os.WriteFile(filepath.Join(dir, "raft.db"), []byte("state"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.persistTombstone(); err != nil {
+	if err := n.persistTombstone(1); err != nil {
 		t.Fatal(err)
 	}
 	return n

@@ -110,7 +110,8 @@ booleans (`KeyringRotationEnabled`, `BatchApplyCh`) keep the enabled default.
 |---|---|---|---|
 | `enabled` | bool | `true` | Enable autopilot. |
 | `cleanup_dead_servers` | bool | `true` | Remove dead servers. |
-| `dead_server_last_contact_threshold` | duration | `24h` | Dead threshold. |
+| `dead_server_last_contact_threshold` | duration | `24h` | Legacy dead threshold when no live desired source is configured. |
+| `desired_peer_reap_after` | duration | `0` | Managed no-contact threshold; zero derives `2 * termination_grace_period` (120s for 60s). Positive values below that minimum fail validation. |
 | `min_quorum` | int | `2` | Never drop below this voter count. |
 | `stabilization_time` | duration | `10s` | Wait between membership changes. |
 | `heartbeat_interval` | duration | `1s` | Follower tracking tick. |

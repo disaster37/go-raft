@@ -741,3 +741,41 @@ func TestValidateAdditionalBranches(t *testing.T) {
 		t.Fatal("routable address classified as unroutable")
 	}
 }
+
+func TestAutopilotDesiredPeerReapAfter(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Autopilot.DesiredPeerReapAfter != 0 {
+		t.Fatalf("desired peer reap default = %s, want 0 (derive)", cfg.Autopilot.DesiredPeerReapAfter)
+	}
+	if err := Validate(&cfg, false); err != nil {
+		t.Fatalf("zero reap threshold should validate: %v", err)
+	}
+
+	cfg.Autopilot.DesiredPeerReapAfter = cfg.TerminationGracePeriod
+	if err := Validate(&cfg, false); err == nil {
+		t.Fatal("threshold below 2*termination_grace_period was accepted")
+	}
+
+	cfg.Autopilot.DesiredPeerReapAfter = 2 * cfg.TerminationGracePeriod
+	if err := Validate(&cfg, false); err != nil {
+		t.Fatalf("minimum threshold should validate: %v", err)
+	}
+
+	cfg.Autopilot.DesiredPeerReapAfter = 3 * cfg.TerminationGracePeriod
+	if err := Validate(&cfg, false); err != nil {
+		t.Fatalf("larger threshold should validate: %v", err)
+	}
+
+	cfg.Autopilot.DesiredPeerReapAfter = -time.Second
+	if err := Validate(&cfg, false); err == nil {
+		t.Fatal("negative threshold was accepted")
+	}
+}
+
+func TestRegisterViperDefaultsDesiredPeerReapAfter(t *testing.T) {
+	v := viper.New()
+	RegisterViperDefaults(v, "raft")
+	if v.GetDuration("raft.autopilot.desired_peer_reap_after") != 0 {
+		t.Fatalf("viper default = %s", v.GetDuration("raft.autopilot.desired_peer_reap_after"))
+	}
+}

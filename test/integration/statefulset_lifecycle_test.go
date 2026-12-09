@@ -190,10 +190,25 @@ func TestStatefulSetReplicasOnlyScaleDownAndRetainedPVCRejoin(t *testing.T) {
 			}
 			waitNodeConfiguration(t, nodes, 3, 20*time.Second)
 
-			// Direct 3->1 through the live desired source. Removed servers stop
-			// receiving the committed configuration once the leader removes
-			// them, so only the desired node must observe the final set.
+			// Direct 3->1 through the live desired source. Start both drains
+			// immediately, before membership converges, and force the highest
+			// removed ordinal into leadership while it is draining.
 			source.set(nodeID(0))
+			results := make(map[*testNode]<-chan drainResult, len(nodes)-1)
+			for _, n := range nodes[1:] {
+				results[n] = startDrainAsync(n, 20*time.Second)
+			}
+			for _, n := range nodes[1:] {
+				waitDrainStarted(t, n)
+			}
+			leader = leaderOf(t, nodes)
+			if leader != nodes[2] {
+				transferLeadershipTo(t, leader, nodes[2], nodeID(2))
+			}
+			if !nodes[2].node.IsLeader() {
+				t.Fatal("highest removed ordinal did not become leader mid-drain")
+			}
+
 			waitNodeConfiguration(t, nodes[:1], 1, 40*time.Second)
 			if ids := sortedServerIDs(nodes[0]); len(ids) != 1 || ids[0] != nodeID(0) {
 				t.Fatalf("after scale-down servers = %v", ids)
@@ -201,14 +216,12 @@ func TestStatefulSetReplicasOnlyScaleDownAndRetainedPVCRejoin(t *testing.T) {
 			// Gracefully drain the removed pods. Drain persists a tombstone so
 			// the retained PVC can clean-rejoin later.
 			for _, n := range nodes[1:] {
-				drainCtx, drainCancel := context.WithTimeout(context.Background(), 20*time.Second)
-				mode, err := n.node.DrainForShutdown(drainCtx)
-				drainCancel()
-				if err != nil {
-					t.Fatalf("drain %s: %v", n.node.NodeID(), err)
+				got := awaitDrain(t, n, results[n], 20*time.Second)
+				if got.err != nil {
+					t.Fatalf("drain %s: %v", n.node.NodeID(), got.err)
 				}
-				if mode != raft.ShutdownScaleDown {
-					t.Fatalf("drain %s mode = %q", n.node.NodeID(), mode)
+				if got.mode != raft.ShutdownScaleDown {
+					t.Fatalf("drain %s mode = %q", n.node.NodeID(), got.mode)
 				}
 				if _, err := os.Stat(filepath.Join(n.dir, "removed.json")); err != nil {
 					t.Fatalf("missing tombstone for %s: %v", n.node.NodeID(), err)
