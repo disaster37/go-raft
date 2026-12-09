@@ -6,8 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Lifecycle-completion changes proposed for the next minor release. No release
-date, tag, or version approval is implied.
+## [1.1.0] - 2026-12-09
+
+Lifecycle-completion release: committed membership, survivor-side scale-down
+removal, and desired-aware dead-server cleanup. The minor version reflects a
+managed reaping behaviour change for existing `DesiredPeers` deployments even
+though the API is additive.
 
 ### Added
 
@@ -33,9 +37,15 @@ date, tag, or version approval is implied.
 - `Node.CommittedConfiguration` (log-derived committed membership with
   per-commit caching and clones), `Node.RemoveServerAt` (indexed removal with
   committed proof), and `Node.TransferLeadershipTo` (targeted transfer).
-- `autopilot.desired_peer_reap_after`: zero derives
-  `2 * termination_grace_period` (120s for a 60s grace); positive values below
-  that minimum are rejected.
+- `autopilot.NewWithDeadServerHandler` so `Node` can delegate desired-aware
+  dead-server removal to a custom handler instead of calling Raft removal
+  directly.
+- `AutopilotConfig.DesiredPeerReapAfter` (`autopilot.desired_peer_reap_after`):
+  zero derives `2 * termination_grace_period` (120s for a 60s grace); positive
+  values below that minimum are rejected.
+- Sentinel errors `ErrRecoveryUnauthorized`,
+  `ErrCommittedConfigurationUnavailable`, `ErrNotDesiredLeader`,
+  `ErrSelfRemovalForbidden`, and `ErrDesiredServerRemoval`.
 - Optional committed-view and desired-reaper metrics:
   `raft_committed_configuration_available`,
   `raft_committed_configuration_scan_errors_total`,
@@ -63,20 +73,30 @@ date, tag, or version approval is implied.
   error or restore readiness on stale trust.
 - Torn or stale `leaf.pem`/legacy leaf pairs self-repair instead of wedging
   startup.
-- Issue #4: a node that becomes leader while already draining transfers to a
-  healthy desired survivor instead of removing itself. `DrainForShutdown` never
-  mutates membership, and a leader-side commit notification lets the departing
-  process prove committed absence.
+- Issue #4: a scale-down node that becomes leader mid-drain no longer removes
+  itself. It transfers leadership to a healthy desired survivor, which performs
+  the removal once committed absence is proven. `DrainForShutdown` never mutates
+  membership, a leader-side commit notification lets the departing process prove
+  committed absence, and `ShutdownScaleDown` requires that committed proof.
 - Removal, drain, reconciliation, and reaping fail closed when a compacted log
   cannot prove committed membership. A leader re-appends an identical
   membership checkpoint to recover from losing its only configuration entry,
   and readiness may fall back to the latest configuration for positive local
   membership after snapshot restore.
-- `DesiredPeers` no longer disables dead-server cleanup. Managed reaping is
-  desired-aware, committed, highest-ordinal-only, and one-at-a-time.
 
 ### Changed
 
+- **Behaviour change — managed dead-server cleanup.** `DesiredPeers` no longer
+  force-disables dead-server cleanup; `AutopilotConfig.CleanupDeadServers`
+  keeps its `true` default for configured desired sets. Managed reaping is
+  desired-aware, committed, highest-ordinal-only, and one-at-a-time, so a dead
+  undesired peer is now removed without operator action. The no-contact
+  threshold is `AutopilotConfig.DesiredPeerReapAfter`, which defaults to
+  `2 × termination_grace_period` (120s with the default 60s grace); positive
+  values below that minimum are rejected. Operators who do not want dead peers
+  reaped must set `autopilot.cleanup_dead_servers: false` explicitly. The API
+  is additive, but this changes runtime behaviour for existing `DesiredPeers`
+  deployments on upgrade.
 - License updated to Apache-2.0.
 - `PerformanceMultiplier` accepts values below `1.0` (floored at 5ms) so tests
   run quickly; `NewInmemNode` uses a unique temporary directory and cleans it
