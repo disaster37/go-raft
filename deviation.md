@@ -5,6 +5,7 @@
 - **PR:** https://github.com/disaster37/go-raft/pull/2 (draft)
 - **Plan:** `.opencode/plans/fix-raft-statefulset-lifecycle.md`
 - **Latest implementation commit when written:** `9d19540`
+- **Refreshed:** 2026-12-09 for `fix/issue-4-scale-down-survivor-removal` (PR #5); see §11 for the current status. Sections 1–10 keep their original rationale history.
 - **Purpose:** explain every place where the implementation deviates from the plan, why the deviation exists, the risk it carries, and what decision the architect should make when revising the plan.
 
 ## 1. Executive summary
@@ -16,7 +17,7 @@ The implementation covers plan Tasks 0–10 and the core design contracts in §3
 - **Coverage gaps (not design deviations):** G1–G3.
 - **Review-fixed defects:** X1–X5.
 - **Behavior/compatibility changes:** B1–B4.
-- **Local verification:** `gofmt`, `goimports`, `go build`, `go vet`, `go test -race -covermode=atomic ./...`, and `golangci-lint run` all pass. Dagger CI could not run locally because the engine reported `no engine capacity`.
+- **Local verification (at the time of writing):** `gofmt`, `goimports`, `go build`, `go vet`, `go test -race -covermode=atomic ./...`, and `golangci-lint run` all pass. Dagger CI could not run locally because the engine reported `no engine capacity`; this is superseded by §11, where the canonical gate passes.
 
 ## 2. Deviation register
 
@@ -221,7 +222,10 @@ The reviewer also wired `SetRotationGateBlockers` into the gate in `9d19540`.
 9. Is the deterministic bootstrap key ID (B2) an acceptable compatibility change?
 10. Who owns the companion `dagger-kubernetes` E2E and the release tag?
 
-## 9. Verification snapshot
+## 9. Verification snapshot (historical, 2026-12-03)
+
+These results are retained for the original `9d19540` slice. The current gate
+result is in §11.
 
 Run from `/projects/go-raft` on `fix/raft-statefulset-lifecycle` at `9d19540`:
 
@@ -260,7 +264,7 @@ Task 5 hand-off.
 | B4 | **Accepted** | Legacy Secrets without `keyring.json` remain readable under the documented synchronization preconditions; migration is not automatic. | `TestLegacySynchronizedSecretStartup`, `TestSecretBootstrapOrdinal0ReusesExisting` |
 | G1 | **Covered** | The Task 11 matrix is now covered in `test/integration` for both PKI modes and both storage backends where applicable. See the matrix below. | `test/integration/task4_*_test.go` |
 | G2 | **Covered** | Failed-install readiness, readiness metrics, and legacy synchronized-Secret startup are now asserted. The v1.0 migration precondition remains documented and is not automatic. | `TestTask4InstallFailureBlocksGatesAndRecovers`, `TestKeyringInstallFailurePublishesReadinessFalse`, `TestDrainIsTerminalAndPublishesReadinessAndMetrics`, `TestLegacySynchronizedSecretStartup` |
-| G3 | **External blocker** | Companion `dagger-kubernetes` wiring/E2E and release tagging are outside this repository. Dagger CI for this repository is infrastructure-blocked when the remote engine has no capacity; this is reported, never claimed green. | n/a |
+| G3 | **External blocker** | Companion `dagger-kubernetes` wiring/E2E and release tagging are outside this repository. The canonical Dagger CI for this repository now passes with the pinned local engine (§11); only the companion E2E remains external. | n/a |
 
 ### G1 matrix now covered
 
@@ -283,21 +287,12 @@ Task 5 hand-off.
 ### Remaining blockers
 
 - Companion `dagger-kubernetes` Tasks 6–7 are out of scope for this repository.
-- Canonical Dagger CI must pass on an engine with capacity. If the remote engine
-  reports `no engine capacity` and the local Docker fallback cannot run, the
-  Dagger gate is **not green** and is reported as infrastructure-blocked.
-- Engine capacity is not the only Dagger blocker, and saying so would be
-  inaccurate. The `ci` function's coverage step
-  (`dagger/main.go` `checkCoverageFile`) enforces a filtered statement total of
-  90% and per-package 95% for `config`, `discovery`, and `keyring`. Measured on
-  this branch with `go test -race -count=1 -covermode=atomic ./...`:
-  total ≈ 83%, `config` 94.0%, `discovery` 91.0%, `keyring` 83.9%. The same
-  shortfall exists at the upstream baseline `9d19540` (`config` 93.4%,
-  `discovery` 91.0%, `keyring` 83.2%), so this slice inherited it rather than
-  causing it, but the gate would still fail today even with engine capacity.
-  Closing it requires a separately scoped coverage work item (new
-  `config`/`discovery`/`keyring` unit coverage); it must not be fixed by
-  lowering the thresholds or skipping the check.
+- Canonical Dagger CI is **green** as of §11: `ci --static=true` exits 0 with the
+  pinned local engine. Earlier `no engine capacity` and cloud-502 reports were
+  infrastructure failures, not gate results, and no longer apply.
+- The coverage gate passes at **91.1%** (threshold 90%; `config` 98.8%,
+  `discovery` 97.0%, `keyring` 96.3%). The old ≈83% measurement describes only
+  the historical `9d19540` slice and must not be used for the current branch.
 - No tag, publication, version bump to `v1.1.0`, or release approval is part of
   this slice. Validation precedes those actions.
 
@@ -352,3 +347,37 @@ Covering tests: `TestTask4DrainingLeaderTransfersToDesiredSurvivor`,
 `TestSelectDesiredReapCandidateHighestCommittedOrdinalOnly`,
 `TestReapDesiredDeadServersSkipsWithoutMutation`,
 `TestAutopilotDeadServerHandlerReleasesMutexAndDoesNotRemove`.
+
+## 11. Status refresh — 2026-12-09 (PR #5)
+
+**Branch:** `fix/issue-4-scale-down-survivor-removal`
+**Head at refresh:** `c37c734` (this docs commit follows it)
+**Commands:** `dagger call -m ./dagger --src . format-check` and
+`dagger call -m ./dagger --src . ci --static=true export --path out`, using the
+pinned Dagger v0.21.8 CLI against a local Docker engine and the committed module
+sources (no local-path, worktree or dependency overrides).
+
+**Result:** `ci --static=true` exits 0. Format-check, lint, vulncheck, gosec,
+race-enabled tests with the six fuzz targets, build and docs all pass.
+**Coverage: 91.1% ≥ 90.0%.** Per-package thresholds: `config` 98.8%,
+`discovery` 97.0%, `keyring` 96.3%. The gap was closed with tests (commit
+`c37c734`), not by lowering or widening the gate; no `nolint` or
+coverage-ignore markers were added.
+
+### Genuine deviations and gaps still open
+
+- **No real-cluster validation.** The Task 11 matrix runs in-process in
+  `test/integration`; k8s/kind/envtest was not run because no cluster exists in
+  this environment. Companion `dagger-kubernetes` E2E remains external (G3).
+- **Defensive branch not exercised.** `node_membership.go:122`
+  (`RemoveServerAt` reporting a missing removal index when a successfully
+  applied config-change future returns index 0) cannot be triggered without
+  faking `*hraft.Raft`. It is a defensive guard, not dead code, and remains
+  uncovered.
+- **Pre-existing `-race` flake.** `TestInternalTransferLeadershipError` checks
+  `IsLeader()` and then calls `TransferLeadership` in a two-voter cluster after
+  closing the only other voter; the leader can step down in that window and
+  `ErrNotLeader` is mapped to a nil success. It reproduces on base `fbe979d`
+  (6/30 failures under CPU load, same `expected transfer error` assertion), and
+  the test/helper code is unchanged by this branch. A clean full `-race` run
+  passes.
