@@ -154,6 +154,14 @@ installed via `Manager.InstallTLSKeyring` after cluster-ID/generation,
 strictly-newer-version, validity, digest, and drain checks. It never writes the
 FSM or advances Raft indexes.
 
+A trust-only legacy CA anchor is published in `ca-bundle.crt` and
+`keyring.json` but never as a presentation leaf and never as a `ca.key`. While
+the anchor is the active key (STAGED), `ca.crt` is the legacy certificate and
+`ca.key` is empty; after activation and prune, the managed CA is active and the
+settled bundle contains only it. A node that starts with preloaded managed
+material but no FSM keyring seeds the FSM from exactly that keyring once; the
+FSM's applying log index is authoritative, not the imported Secret index.
+
 A durable Secret hint may satisfy an echo before the local FSM applies that
 entry. This is safe because publication is post-commit and the exact
 transport/cache state named by the digest is durable. An older FSM retry cannot

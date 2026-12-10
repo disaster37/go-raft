@@ -3,11 +3,13 @@
 package keyring
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"sort"
@@ -36,6 +38,10 @@ type TLSKey struct {
 	NotAfter     time.Time `json:"not_after"`
 	AppliedIndex uint64    `json:"applied_index"`
 	IsCA         bool      `json:"is_ca"`
+	// TrustOnly marks a key that contributes a CA certificate as a trust
+	// anchor and never owns a private key. It is always shared-ca, can never
+	// be selected for presentation, and never issues certificates.
+	TrustOnly bool `json:"trust_only,omitempty"`
 }
 
 // TLSKeyring is the replicated set of TLS keys stored in the Raft FSM.
@@ -103,7 +109,16 @@ const (
 // KeyringFormatVersion is the canonical digest format version.
 const KeyringFormatVersion = 1
 
-// Validate checks the keyring invariants.
+// KeyringFormatVersionTrustOnly is the canonical digest format used only when
+// the keyring contains a trust-only key. Keeping format 1 byte-identical for
+// ordinary keyrings preserves v1.1.1 digests; the new format makes a v1.1.1
+// reader fail closed on the digest instead of silently dropping the trust-only
+// flag during JSON decoding.
+const KeyringFormatVersionTrustOnly = 2
+
+// Validate checks the keyring invariants. Trust-only keys are validated as CA
+// certificates without a private key; ordinary keys keep their previous
+// validation rules for backward compatibility.
 func (k *TLSKeyring) Validate() error {
 	if k == nil {
 		return fmt.Errorf("keyring is nil")
@@ -118,7 +133,9 @@ func (k *TLSKeyring) Validate() error {
 		return fmt.Errorf("keyring term must be >= 1")
 	}
 	seen := make(map[string]struct{}, len(k.Keys))
+	anchors := make(map[string]string, len(k.Keys))
 	foundActive := 0
+	now := time.Now()
 	for _, key := range k.Keys {
 		if key == nil {
 			return fmt.Errorf("keyring contains a nil key")
@@ -136,6 +153,16 @@ func (k *TLSKeyring) Validate() error {
 		if key.PKIMode != string(config.PKIModeSharedCA) && key.PKIMode != string(config.PKIModeSelfSigned) {
 			return fmt.Errorf("keyring key %q has invalid pki_mode %q", key.ID, key.PKIMode)
 		}
+		if key.TrustOnly {
+			cert, err := validateTrustOnlyKey(key, now)
+			if err != nil {
+				return err
+			}
+			if existing, ok := anchors[string(cert.Raw)]; ok {
+				return fmt.Errorf("keyring keys %q and %q contain the same trust-only anchor", existing, key.ID)
+			}
+			anchors[string(cert.Raw)] = key.ID
+		}
 		if key.ID == k.ActiveKeyID {
 			foundActive++
 		}
@@ -143,7 +170,63 @@ func (k *TLSKeyring) Validate() error {
 	if foundActive != 1 {
 		return fmt.Errorf("active key %q must identify exactly one key in the keyring", k.ActiveKeyID)
 	}
+	if presentation := k.PresentationKey(); presentation != nil && presentation.TrustOnly {
+		return fmt.Errorf("keyring presentation key %q cannot be trust-only", presentation.ID)
+	}
+	if active := k.GetActive(); active != nil && active.TrustOnly && k.Phase() != PhaseStaged {
+		return fmt.Errorf("keyring active key %q can be trust-only only in STAGED", active.ID)
+	}
 	return nil
+}
+
+func validateTrustOnlyKey(key *TLSKey, now time.Time) (*x509.Certificate, error) {
+	if key.PKIMode != string(config.PKIModeSharedCA) {
+		return nil, fmt.Errorf("trust-only key %q must use pki_mode %q", key.ID, config.PKIModeSharedCA)
+	}
+	if key.KeyPEM != "" {
+		return nil, fmt.Errorf("trust-only key %q must not carry a private key", key.ID)
+	}
+	cert, err := parseSingleCertificate(key.CertPEM)
+	if err != nil {
+		return nil, fmt.Errorf("trust-only key %q: %w", key.ID, err)
+	}
+	if !cert.IsCA {
+		return nil, fmt.Errorf("trust-only key %q certificate is not a CA", key.ID)
+	}
+	if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return nil, fmt.Errorf("trust-only key %q certificate is not currently valid", key.ID)
+	}
+	return cert, nil
+}
+
+func parseSingleCertificate(certPEM []byte) (*x509.Certificate, error) {
+	rest := certPEM
+	var cert *x509.Certificate
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("certificate PEM contains a %q block", block.Type)
+		}
+		if cert != nil {
+			return nil, fmt.Errorf("certificate PEM contains more than one certificate")
+		}
+		parsed, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse certificate: %w", err)
+		}
+		cert = parsed
+	}
+	if cert == nil {
+		return nil, fmt.Errorf("certificate PEM contains no certificate")
+	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return nil, fmt.Errorf("certificate PEM contains trailing data")
+	}
+	return cert, nil
 }
 
 // CompareVersion orders keyrings lexicographically by (Term, AppliedIndex).
@@ -186,6 +269,14 @@ func (k *TLSKeyring) Phase() RotationPhase {
 	pending := k.PendingKey()
 	if active == nil || pending == nil {
 		return PhaseStable
+	}
+	// Trust-only anchors have no usable timestamp or private key, so their
+	// phase is derived from their role, never from creation/index heuristics.
+	if active.TrustOnly {
+		return PhaseStaged
+	}
+	if pending.TrustOnly {
+		return PhaseActiveDual
 	}
 	if active.AppliedIndex != 0 && pending.AppliedIndex != 0 && pending.AppliedIndex != active.AppliedIndex {
 		if pending.AppliedIndex > active.AppliedIndex {
@@ -258,6 +349,7 @@ type digestKey struct {
 	NotAfter     time.Time `json:"not_after"`
 	AppliedIndex uint64    `json:"applied_index"`
 	IsCA         bool      `json:"is_ca"`
+	TrustOnly    bool      `json:"trust_only,omitempty"`
 }
 
 type digestDocument struct {
@@ -271,12 +363,30 @@ type digestDocument struct {
 
 // CanonicalDigest returns the canonical SHA-256 digest of the keyring scoped
 // to clusterID. Map ordering and JSON whitespace cannot affect the result.
+// Ordinary keyrings use format 1 unchanged; a keyring containing a trust-only
+// anchor uses format 2 so older readers fail closed on the digest.
 func (k *TLSKeyring) CanonicalDigest(clusterID string) (string, error) {
 	if k == nil {
 		return "", fmt.Errorf("keyring is nil")
 	}
+	return k.canonicalDigest(clusterID, k.digestFormatVersion())
+}
+
+func (k *TLSKeyring) digestFormatVersion() int {
+	for _, key := range k.Keys {
+		if key != nil && key.TrustOnly {
+			return KeyringFormatVersionTrustOnly
+		}
+	}
+	return KeyringFormatVersion
+}
+
+func (k *TLSKeyring) canonicalDigest(clusterID string, format int) (string, error) {
+	if k == nil {
+		return "", fmt.Errorf("keyring is nil")
+	}
 	doc := digestDocument{
-		Format:       KeyringFormatVersion,
+		Format:       format,
 		ClusterID:    clusterID,
 		Term:         k.Term,
 		AppliedIndex: k.AppliedIndex,
@@ -296,6 +406,7 @@ func (k *TLSKeyring) CanonicalDigest(clusterID string) (string, error) {
 			NotAfter:     key.NotAfter.UTC(),
 			AppliedIndex: key.AppliedIndex,
 			IsCA:         key.IsCA,
+			TrustOnly:    key.TrustOnly,
 		})
 	}
 	sort.Slice(doc.Keys, func(i, j int) bool { return doc.Keys[i].ID < doc.Keys[j].ID })
@@ -305,6 +416,33 @@ func (k *TLSKeyring) CanonicalDigest(clusterID string) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// NewTrustOnlyKeyFromCAPEM builds a deterministic trust-only SharedCA key from
+// exactly one currently valid CA certificate. The key carries no private key,
+// so it contributes a verification anchor but can never present or issue.
+func NewTrustOnlyKeyFromCAPEM(certPEM []byte) (*TLSKey, error) {
+	cert, err := parseSingleCertificate(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("trust-only key: %w", err)
+	}
+	now := time.Now()
+	if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return nil, fmt.Errorf("trust-only key: certificate is not currently valid")
+	}
+	if !cert.IsCA {
+		return nil, fmt.Errorf("trust-only key: certificate is not a CA")
+	}
+	sum := sha256.Sum256(cert.Raw)
+	return &TLSKey{
+		ID:          fmt.Sprintf("raft-trust-%s", hex.EncodeToString(sum[:16])),
+		PKIMode:     string(config.PKIModeSharedCA),
+		CertPEM:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}),
+		CreatedTime: cert.NotBefore.UTC(),
+		NotAfter:    cert.NotAfter.UTC(),
+		IsCA:        true,
+		TrustOnly:   true,
+	}, nil
 }
 
 // GenerateTLSKeyWithGoca generates a new TLSKey using goca.
