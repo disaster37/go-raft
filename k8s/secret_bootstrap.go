@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -63,6 +64,10 @@ type SecretBootstrapConfig struct {
 	PKIMode      config.PKIMode
 	Sealer       storage.Sealer
 	Logger       observ.Logger
+	// AdditionalTrustAnchorPEM is a legacy CA certificate trusted by
+	// certificate only. It is consumed solely while generating a new initial
+	// keyring; it never acts as a mutable out-of-band trust list.
+	AdditionalTrustAnchorPEM []byte
 }
 
 // SecretBootstrapProvider implements pki.BootstrapProvider and keyring.Store
@@ -142,6 +147,78 @@ func (p *SecretBootstrapProvider) ClaimBootstrap(ctx context.Context, intent *pk
 		return nil, fmt.Errorf("secret bootstrap: read secret %s: %w", p.cfg.SecretName, err)
 	}
 	return p.createSecret(ctx, intent)
+}
+
+// ImportGeneratedBootstrap creates the initial managed Secret from
+// provider-generated material plus one cert-only legacy anchor. It refuses
+// every existing Secret, including an empty one or an identity match, so a
+// resumed migration can never mint a second CA.
+func (p *SecretBootstrapProvider) ImportGeneratedBootstrap(ctx context.Context, identity pki.ClusterIdentity) (*pki.BootstrapMaterial, error) {
+	if p.cfg.Clientset == nil {
+		return nil, fmt.Errorf("secret bootstrap: clientset is required")
+	}
+	if p.cfg.Namespace == "" || p.cfg.SecretName == "" {
+		return nil, fmt.Errorf("secret bootstrap: namespace and secret name are required")
+	}
+	if identity.ClusterID == "" {
+		return nil, fmt.Errorf("secret bootstrap: import requires a cluster ID")
+	}
+	if identity.BootstrapToken == "" {
+		return nil, fmt.Errorf("secret bootstrap: import requires a bootstrap token")
+	}
+	if identity.BootstrapState != bootstrapStateReady {
+		return nil, fmt.Errorf("secret bootstrap: import requires bootstrap-state %q", bootstrapStateReady)
+	}
+	if identity.Generation == 0 {
+		return nil, fmt.Errorf("secret bootstrap: import requires a non-zero generation")
+	}
+	if p.cfg.PKIMode != config.PKIModeSharedCA {
+		return nil, fmt.Errorf("secret bootstrap: import requires pki_mode %q", config.PKIModeSharedCA)
+	}
+	if len(p.cfg.AdditionalTrustAnchorPEM) == 0 {
+		return nil, fmt.Errorf("secret bootstrap: import requires a legacy trust anchor certificate")
+	}
+	if _, err := p.cfg.Clientset.CoreV1().Secrets(p.cfg.Namespace).Get(ctx, p.cfg.SecretName, metav1.GetOptions{}); err == nil {
+		return nil, fmt.Errorf("secret bootstrap: refusing to import over existing secret %s", p.cfg.SecretName)
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("secret bootstrap: read secret %s: %w", p.cfg.SecretName, err)
+	}
+	kr, err := p.generateInitialKeyring()
+	if err != nil {
+		return nil, err
+	}
+	digest, err := kr.CanonicalDigest(identity.ClusterID)
+	if err != nil {
+		return nil, err
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: p.cfg.SecretName, Namespace: p.cfg.Namespace},
+		Data:       map[string][]byte{},
+	}
+	if err := p.applyKeyringToSecret(secret, kr, identity, digest); err != nil {
+		return nil, err
+	}
+	secret.Data[secretKeyBootstrapStat] = []byte(bootstrapStateReady)
+	secret.Data[secretKeyBootstrapTok] = []byte(identity.BootstrapToken)
+	if _, err := p.cfg.Clientset.CoreV1().Secrets(p.cfg.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("secret bootstrap: refusing to import over existing secret %s", p.cfg.SecretName)
+		}
+		return nil, fmt.Errorf("secret bootstrap: create secret %s: %w", p.cfg.SecretName, err)
+	}
+	if err := p.cacheKeyring(kr, identity); err != nil {
+		return nil, err
+	}
+	p.cfg.Logger.Info("secret bootstrap: imported generated recovery secret", map[string]any{"secret": p.cfg.SecretName})
+	mat := materialFromKeyring(kr, identity)
+	if active := kr.GetActive(); active != nil {
+		keyPEM, unsealErr := p.unseal(active.KeyPEM)
+		if unsealErr != nil {
+			return nil, unsealErr
+		}
+		mat.CAKeyPEM = keyPEM
+	}
+	return mat, nil
 }
 
 // BeforeActivate publishes the staged recovery bundle while the STAGED state
@@ -415,7 +492,36 @@ func (p *SecretBootstrapProvider) generateInitialKeyring() (*keyring.TLSKeyring,
 		if err != nil {
 			return nil, err
 		}
-		return keyring.KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: certPEM, CAKeyPEM: keyPEM}, p.cfg.Sealer, now)
+		kr, err := keyring.KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: certPEM, CAKeyPEM: keyPEM}, p.cfg.Sealer, now)
+		if err != nil {
+			return nil, err
+		}
+		if len(p.cfg.AdditionalTrustAnchorPEM) == 0 {
+			return kr, nil
+		}
+		anchor, err := keyring.NewTrustOnlyKeyFromCAPEM(p.cfg.AdditionalTrustAnchorPEM)
+		if err != nil {
+			return nil, fmt.Errorf("secret bootstrap: parse additional trust anchor: %w", err)
+		}
+		anchorCert, err := anchor.ParseCert()
+		if err != nil {
+			return nil, fmt.Errorf("secret bootstrap: parse additional trust anchor: %w", err)
+		}
+		newCACert, err := kr.Keys[0].ParseCert()
+		if err != nil {
+			return nil, fmt.Errorf("secret bootstrap: parse generated CA: %w", err)
+		}
+		if bytes.Equal(anchorCert.Raw, newCACert.Raw) {
+			return nil, fmt.Errorf("secret bootstrap: additional trust anchor is identical to the generated CA")
+		}
+		return &keyring.TLSKeyring{
+			Keys:        []*keyring.TLSKey{anchor, kr.Keys[0]},
+			ActiveKeyID: anchor.ID,
+			Term:        1,
+		}, nil
+	}
+	if len(p.cfg.AdditionalTrustAnchorPEM) > 0 {
+		return nil, fmt.Errorf("secret bootstrap: additional trust anchor requires pki_mode %q", config.PKIModeSharedCA)
 	}
 	suffix, err := randomHex(8)
 	if err != nil {
@@ -490,6 +596,9 @@ func (p *SecretBootstrapProvider) readState(ctx context.Context) (*secretState, 
 	}
 	certPEM, okCert := secret.Data[secretKeyCACert]
 	keyPEM, okKey := secret.Data[secretKeyCAKey]
+	if len(p.cfg.AdditionalTrustAnchorPEM) > 0 {
+		return nil, fmt.Errorf("secret bootstrap: additional trust anchor is only valid for a generated managed keyring, not a legacy raw import")
+	}
 	if !okCert || !okKey || len(certPEM) == 0 || len(keyPEM) == 0 {
 		return nil, errEmptySecret
 	}
@@ -583,6 +692,11 @@ func (p *SecretBootstrapProvider) validateKeyring(kr *keyring.TLSKeyring) error 
 		if key == nil {
 			continue
 		}
+		if key.TrustOnly {
+			// Trust-only anchors are certificate-only by definition; their
+			// certificate validity is enforced by keyring.Validate.
+			continue
+		}
 		keyPEM, err := p.unseal(key.KeyPEM)
 		if err != nil {
 			return fmt.Errorf("secret bootstrap: unseal key %q: %w", key.ID, err)
@@ -618,12 +732,7 @@ func (p *SecretBootstrapProvider) cache(mat *pki.BootstrapMaterial) error {
 	if err := fileutil.WriteFile0600(filepath.Join(p.cfg.CacheDir, secretKeyCACert), mat.CACertPEM); err != nil {
 		return err
 	}
-	if len(mat.CAKeyPEM) > 0 {
-		if err := fileutil.WriteFile0600(filepath.Join(p.cfg.CacheDir, secretKeyCAKey), mat.CAKeyPEM); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeCachedCAKey(p.cfg.CacheDir, mat.CAKeyPEM)
 }
 
 func (p *SecretBootstrapProvider) cacheKeyring(kr *keyring.TLSKeyring, identity pki.ClusterIdentity) error {
@@ -647,10 +756,22 @@ func (p *SecretBootstrapProvider) cacheKeyring(kr *keyring.TLSKeyring, identity 
 	if err := fileutil.WriteFile0600(filepath.Join(p.cfg.CacheDir, secretKeyCACert), active.CertPEM); err != nil {
 		return err
 	}
-	if len(keyPEM) > 0 {
-		if err := fileutil.WriteFile0600(filepath.Join(p.cfg.CacheDir, secretKeyCAKey), keyPEM); err != nil {
-			return err
+	return writeCachedCAKey(p.cfg.CacheDir, keyPEM)
+}
+
+// writeCachedCAKey removes a stale cached ca.key when the active key has no
+// private key (a trust-only anchor). Leaving an old file behind would expose a
+// CA key that no longer corresponds to the selected keyring.
+func writeCachedCAKey(dir string, keyPEM []byte) error {
+	path := filepath.Join(dir, secretKeyCAKey)
+	if len(keyPEM) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale cached ca key: %w", err)
 		}
+		return nil
+	}
+	if err := fileutil.WriteFile0600(path, keyPEM); err != nil {
+		return err
 	}
 	return nil
 }

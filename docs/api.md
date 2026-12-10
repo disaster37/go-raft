@@ -48,6 +48,7 @@ regenerate the full reference.
 ## Package `keyring`
 
 - `TLSKey`, `TLSKeyring`, `GenerateTLSKeyWithGoca`, `KeyringFromBootstrapCA`
+- `TLSKey.TrustOnly` and `NewTrustOnlyKeyFromCAPEM(certPEM) (*TLSKey, error)` add a certificate-only SharedCA trust anchor. A trust-only key has no private key, never issues, and is never selected for presentation. `KeyringFormatVersion = 1` is unchanged for ordinary keyrings; `KeyringFormatVersionTrustOnly = 2` is selected only when an anchor is present.
 - `Manager`, `ManagerConfig`, `NewManager`
 - `KeyringApplier`, `PhasedRotator`, `RotatorConfig`, `NewPhasedRotator`
 
@@ -75,6 +76,8 @@ regenerate the full reference.
 
 - `NewClientset`
 - `SecretBootstrapConfig`, `SecretBootstrapProvider`, `NewSecretBootstrapProvider`
+- `SecretBootstrapConfig.AdditionalTrustAnchorPEM` seeds one cert-only legacy CA anchor into a newly generated SharedCA keyring.
+- `SecretBootstrapProvider.ImportGeneratedBootstrap(ctx, pki.ClusterIdentity) (*pki.BootstrapMaterial, error)` atomically creates the managed Secret as a two-key STAGED keyring (legacy anchor active, new managed CA pending) with the new private key sealed in `keyring.json` and an empty `ca.key`. It refuses every existing Secret and requires a non-zero generation and `bootstrap-state=ready`.
 - `GenerationStore`, `NewGenerationStore`, `ReadLocalGeneration`, `WriteLocalGeneration`
 - `StatefulSetReplicaReader`, `NewStatefulSetReplicaReader`
 

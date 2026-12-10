@@ -57,6 +57,77 @@ automatically reissues on any absent, torn, stale, corrupt, or mismatched file.
 No manual file deletion is required. Manual-certificate deployments keep their
 own `FileWatcher` files.
 
+## Dual-trust CA migration with a cert-only legacy anchor
+
+Use this path when the live cluster's legacy CA private key is unavailable but
+the public legacy CA certificate is. It is supported by `v1.1.2` and later.
+
+### Generated import
+
+The operator seeds the managed Secret with a newly generated SharedCA key plus
+the legacy CA certificate as a trust-only anchor. The legacy private key is
+never read, copied, generated, or logged. In the downstream CLI/script this is:
+
+```text
+--generate-managed-ca --legacy-ca-cert PATH --legacy-ca-sha256 HEX
+--cluster-id ID --generation N --at-rest-key-file PATH
+```
+
+The existing raw import path (`--ca-cert`/`--ca-key`) remains for installations
+whose current CA key is available. The generated path must:
+
+1. verify the public legacy certificate against the expected SHA-256 fingerprint
+   before calling the library;
+2. refuse any existing managed Secret, including an empty one or an identity
+   match;
+3. require non-empty cluster ID/token, an explicit non-zero generation, and
+   `bootstrap-state=ready`;
+4. call `k8s.SecretBootstrapProvider.ImportGeneratedBootstrap` and print only
+   metadata/fingerprints (never PEM, sealed keys, tokens, or KEK material).
+
+The resulting Secret is a two-key STAGED keyring: legacy cert-only anchor
+active, new managed CA pending, new private key sealed in `keyring.json`, empty
+initial `ca.key`, and `ca-bundle.crt` containing both anchors.
+
+### Required rolling order and mixed-version guarantee
+
+The documented order is the guarantee that no v1.1.1 or older node ever reads a
+keyring containing `trust_only`:
+
+1. **Secret only (old pods untouched).** Create the managed Secret while every
+   pod still runs the previous manual build. Manual pods read their mounted
+   `ca.crt`/`node.crt`/`node.key`; they do not read the managed Secret.
+2. **New binary, manual mode, rotation false.** Roll one pod at a time with the
+   new build, `pki_mode=shared-ca`, managed keyring rotation disabled, and the
+   manual bundle patched to trust legacy + new CAs. Old leaves still present.
+3. **New binary, managed preload, rotation false.** All pods must already run
+   the new build. Preload the managed STAGED keyring for transport, but do not
+   seed the FSM or start a rotation.
+4. **New binary, rotation true, gate `staged`.** Seed the keyring-less FSM from
+   exactly the preloaded keyring and publish the committed STAGED tuple. The
+   FSM's applying log index becomes authoritative; the imported Secret index is
+   not. Hold for the exact gate.
+5. **Gate `active-dual`.** Activation is allowed only from the exact committed
+   STAGED tuple. Both CAs stay trusted.
+6. **Gate `prune`.** Only after explicit approval and the exact ACTIVE_DUAL
+   gate. The legacy anchor is removed; old-leaf clients are now rejected.
+7. **Gate `off`.** Steady managed rotation.
+
+Do not skip from step 1 to step 4: a v1.1.1 node in the same Release must never
+be asked to consume the managed Secret. Holding one old binary after step 3 is
+forbidden; complete the image rollout first.
+
+If an old binary nevertheless reads the format-2 keyring, it fails closed:
+`trust_only` is an unknown JSON field, the anchor has an empty private key, its
+format-1 digest does not match the format-2 `keyring-digest`, and the
+Secret/cache is rejected. If digest checking were bypassed, certificate/key
+pair validation and SharedCA leaf preparation still reject the missing private
+key. The anchor is never silently dropped and the old node never becomes ready
+on that state.
+
+Rollback after the FSM seed must stay on the same `v1.1.2`-based build. Rolling
+back to v1.1.1 would reintroduce the format fence and is not supported.
+
 ## Publication and recovery behavior
 
 The lifecycle keeps this order:

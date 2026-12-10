@@ -1313,3 +1313,62 @@ func TestNodeManualTLSFileWatcherHotReload(t *testing.T) {
 		t.Fatalf("reloaded CA does not trust the new leaf: %v", err)
 	}
 }
+
+func TestInternalSeedKeyringPrefersPreloadedManagedMaterial(t *testing.T) {
+	n := newInternalNode(t)
+	n.cfg.TLS.PKIMode = config.PKIModeSharedCA
+	ca, err := pki.NewMintingCA("managed-ca", "org", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := ca.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorCA, err := pki.NewMintingCA("legacy-ca", "org", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorPEM, _, err := anchorCA.EncodePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor, err := keyring.NewTrustOnlyKeyFromCAPEM(anchorPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := keyring.KeyringFromBootstrapCA(config.PKIModeSharedCA, &pki.BootstrapMaterial{CACertPEM: certPEM, CAKeyPEM: keyPEM}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := &keyring.TLSKeyring{Keys: []*keyring.TLSKey{anchor, full.Keys[0]}, ActiveKeyID: anchor.ID, Term: 1}
+	n.preloadedKeyring = staged
+	n.preloadSource = "secret"
+	// A bootstrap CA must not take precedence over preloaded managed material.
+	n.bootstrap = &pki.BootstrapMaterial{CACertPEM: certPEM, CAKeyPEM: keyPEM}
+
+	seeded, err := n.seedKeyring(context.Background())
+	if err != nil {
+		t.Fatalf("seedKeyring: %v", err)
+	}
+	if seeded == nil || seeded.Term != 1 || seeded.Phase() != keyring.PhaseStaged || len(seeded.Keys) != 2 {
+		t.Fatalf("seed = %+v", seeded)
+	}
+	if seeded == n.preloadedKeyring {
+		t.Fatal("seedKeyring must return a deep clone")
+	}
+	seeded.Keys[0].CertPEM = []byte("mutated")
+	if bytes.Equal(n.preloadedKeyring.Keys[0].CertPEM, seeded.Keys[0].CertPEM) {
+		t.Fatal("preloaded keyring was mutated through the seed")
+	}
+	if err := n.preloadedKeyring.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	invalid := staged.Clone()
+	invalid.Keys[0].KeyPEM = "private"
+	n.preloadedKeyring = invalid
+	if _, err := n.seedKeyring(context.Background()); err == nil {
+		t.Fatal("expected invalid preloaded keyring to fail closed")
+	}
+}

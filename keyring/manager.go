@@ -286,14 +286,23 @@ func (m *Manager) buildView(kr *TLSKeyring) (transport.KeyringView, tls.Certific
 		if key == nil {
 			continue
 		}
+		parsed, parseErr := pki.ParsePEMCert(key.CertPEM)
+		if parseErr != nil {
+			return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("parse key %q certificate: %w", key.ID, parseErr)
+		}
+		if key.TrustOnly {
+			// A trust-only anchor contributes a verification root only. It has
+			// no private key, so it never gets a leaf and can never present.
+			if config.PKIMode(key.PKIMode) != config.PKIModeSharedCA {
+				return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("trust-only key %q must use shared-ca", key.ID)
+			}
+			caPool.AddCert(parsed)
+			continue
+		}
 		isPresentation := key.ID == presentation.ID
 		leaf, material, err := m.leafForKey(key, isPresentation)
 		if err != nil {
 			return transport.KeyringView{}, tls.Certificate{}, nil, err
-		}
-		parsed, parseErr := pki.ParsePEMCert(key.CertPEM)
-		if parseErr != nil {
-			return transport.KeyringView{}, tls.Certificate{}, nil, fmt.Errorf("parse key %q certificate: %w", key.ID, parseErr)
 		}
 		switch config.PKIMode(key.PKIMode) {
 		case config.PKIModeSelfSigned:

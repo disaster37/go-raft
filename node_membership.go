@@ -531,7 +531,28 @@ func (n *Node) startJoinLoop(ctx context.Context) {
 	}
 }
 
+// seedKeyring returns the initial replicated keyring. A node that starts with
+// preloaded managed material but no replicated keyring adopts exactly that
+// preloaded keyring; it is the only initial-seed authority for a keyring-less
+// legacy FSM. Otherwise the bootstrap CA remains the seed source.
 func (n *Node) seedKeyring(context.Context) (*keyring.TLSKeyring, error) {
+	if n.preloadedKeyring != nil {
+		if err := n.preloadedKeyring.Validate(); err != nil {
+			return nil, fmt.Errorf("seed preloaded keyring: %w", err)
+		}
+		seed := n.preloadedKeyring.Clone()
+		// The imported Secret/cache index is not this FSM's log index. The
+		// committed FSM normalization assigns the actual applying log index,
+		// exactly as for a bootstrap-CA seed. Term and all key material are
+		// preserved, so the adopted version cannot silently change.
+		seed.AppliedIndex = 0
+		for _, key := range seed.Keys {
+			if key != nil {
+				key.AppliedIndex = 0
+			}
+		}
+		return seed, nil
+	}
 	if n.bootstrap == nil || len(n.bootstrap.CAKeyPEM) == 0 {
 		return nil, nil
 	}

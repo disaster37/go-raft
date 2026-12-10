@@ -6,6 +6,49 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-10
+
+Additive dual-trust support for a legacy CA whose private key is unavailable.
+A trust-only anchor contributes a CA certificate to verification and
+`ca-bundle.crt` without a private key, and can never present or issue.
+
+### Added
+
+- `keyring.TLSKey.TrustOnly` (`trust_only` JSON field, omitted for ordinary
+  keys) and `keyring.NewTrustOnlyKeyFromCAPEM`. Trust-only keys are always
+  `shared-ca`, carry no private key, have a deterministic
+  `raft-trust-<sha256[0:16]>` ID, and use `cert.NotBefore`/`NotAfter` as their
+  timestamps.
+- `keyring.KeyringFormatVersionTrustOnly = 2`. It is selected only when a
+  keyring contains a trust-only key; ordinary keyrings keep format 1 and their
+  v1.1.1 digest bytes. Older readers therefore fail closed on a digest
+  mismatch instead of silently dropping the flag.
+- `k8s.SecretBootstrapConfig.AdditionalTrustAnchorPEM` and
+  `k8s.SecretBootstrapProvider.ImportGeneratedBootstrap`. The importer creates
+  a two-key STAGED Secret (legacy cert-only anchor active, new managed CA
+  pending) with the new private key sealed in `keyring.json` and an empty
+  `ca.key`.
+- A keyring-less FSM now adopts the exact preloaded managed keyring once in
+  `Node.seedKeyring`, instead of waiting for bootstrap-CA material that is
+  absent on imported clusters.
+
+### Changed
+
+- Keyring validation accepts a trust-only CA certificate without
+  `tls.X509KeyPair`, while still rejecting a malformed, expired, or non-CA
+  certificate, a trust-only key carrying a private key, duplicate anchors, two
+  trust-only keys, and any stable/ACTIVE_DUAL presentation of a trust-only
+  key. Publication skips pair validation only for `TrustOnly`.
+- `ca-bundle.crt` continues to be derived from the keyring, so it contains the
+  legacy anchor and the managed CA during STAGED/ACTIVE_DUAL and only the
+  managed CA after prune. The provider removes a stale cached `ca.key` when
+  the active key is trust-only.
+- Trust-only rotation follows the existing three phases: active anchor +
+  pending managed key is STAGED, managed active + pending anchor is
+  ACTIVE_DUAL, and prune leaves the managed key alone. The anchor is never a
+  presentation leaf and never blocks an installation gate for a missing
+  private key.
+
 ## [1.1.1] - 2026-12-09
 
 ### Added
